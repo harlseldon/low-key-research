@@ -250,13 +250,59 @@ def notify_telegram(text: str) -> None:
         raise RuntimeError(f"Telegram HTTP {resp.status_code}: {resp.text[:300]}")
 
 
+def find_chat_id() -> None:
+    """Print the chat ids that have talked to the bot.
+
+    A bot cannot start a conversation, so the chat only exists here after you
+    have sent it at least one message.
+    """
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN must be set")
+
+    resp = requests.get(
+        f"https://api.telegram.org/bot{token}/getUpdates",
+        impersonate=IMPERSONATE,
+        timeout=30,
+    )
+    payload = resp.json()
+    if not payload.get("ok"):
+        raise RuntimeError(f"Telegram: {payload.get('description')}")
+
+    chats = {}
+    for update in payload.get("result", []):
+        msg = update.get("message") or update.get("channel_post") or {}
+        chat = msg.get("chat")
+        if chat:
+            chats[chat["id"]] = chat
+
+    if not chats:
+        log("no chats yet — open Telegram, send any message to your bot, then rerun")
+        log("(if you set a webhook on this bot, getUpdates stays empty until you delete it)")
+        return
+
+    for chat_id, chat in chats.items():
+        label = (
+            chat.get("title")
+            or " ".join(p for p in (chat.get("first_name"), chat.get("last_name")) if p)
+            or chat.get("username")
+            or "?"
+        )
+        log(f"TELEGRAM_CHAT_ID={chat_id}   ({chat.get('type')}: {label})")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="print matches, send nothing, write nothing")
     parser.add_argument("--seed", action="store_true", help="record current showtimes as seen without notifying")
     parser.add_argument("--notify-first-run", action="store_true", help="notify even when the state file is new")
     parser.add_argument("--test-telegram", action="store_true", help="send a test message and exit")
+    parser.add_argument("--find-chat-id", action="store_true", help="list chat ids that have messaged the bot")
     args = parser.parse_args()
+
+    if args.find_chat_id:
+        find_chat_id()
+        return 0
 
     if args.test_telegram:
         notify_telegram("✅ check-tickets: Telegram configurado correctamente.")

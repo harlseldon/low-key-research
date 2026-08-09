@@ -115,6 +115,33 @@ why the config carries a `timezone` field.
 | `--seed` | record current showtimes as seen without notifying |
 | `--notify-first-run` | notify on the very first run instead of seeding silently |
 | `--test-telegram` | send a test message and exit |
+| `--find-chat-id` | list the chat ids that have messaged the bot |
+
+### Telegram troubleshooting
+
+`run.sh` redirects everything to `logs/check-tickets.log`, so a failed
+`--test-telegram` looks silent. Read the log, or bypass the wrapper:
+
+```bash
+set -a; source .env; set +a
+uv run check_tickets.py --test-telegram
+```
+
+| Error | Cause |
+|---|---|
+| `400 chat not found` | wrong `TELEGRAM_CHAT_ID`, or you never messaged the bot — a bot cannot open a conversation, so your chat id does not exist until you do |
+| `401 Unauthorized` | wrong `TELEGRAM_BOT_TOKEN` |
+| `404` | malformed token (the `bot<TOKEN>` URL did not resolve) |
+
+To fix `chat not found`: open Telegram, send any message to your bot, then
+
+```bash
+set -a; source .env; set +a
+uv run check_tickets.py --find-chat-id
+```
+
+and paste the printed id into `.env`. Personal chat ids are positive; group ids
+are negative and must keep the leading `-`.
 
 ## Changing what is watched
 
