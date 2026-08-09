@@ -1,0 +1,9 @@
+{
+  "countryId": "MX",
+  "timezone": "America/Mexico_City",
+  "movies": ["la-odisea"],
+  "cinemas": ["cinepolis-perisur-cdmx", "cinepolis-universidad-cdmx"],
+  "experience": "IMAX",
+  "minHour": 17,
+  "weekdays": null
+}
