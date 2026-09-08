@@ -85,6 +85,25 @@ def load_extras(path: Path, log) -> list[dict]:
     return [e for e in (data.get("movies") or []) if e.get("slug") or e.get("query")]
 
 
+def all_cinemas(cfg: dict, extras_path: Path, log) -> list[str]:
+    """Every cinema any layer can ask for, so the cartelera covers them all.
+
+    A film has to be *discovered* at a cinema before its preferences can decide
+    whether that cinema is worth reporting, so this union is deliberately wider
+    than what any single movie will be polled for.
+
+    `cinemaChoices` is deliberately *not* included: it is only the menu /cine
+    offers. Pulling it in would resolve films playing solely at a cinema nothing
+    actually polls, costing a billboard call each that returns nothing.
+    """
+    found = list(cfg.get("defaults", {}).get("cinemas") or [])
+    for rule in cfg.get("rules") or []:
+        found += rule.get("cinemas") or []
+    for entry in load_extras(extras_path, log):
+        found += entry.get("cinemas") or []
+    return list(dict.fromkeys(found))  # de-duplicate, keep order
+
+
 def best_match(title: str, year: int | None, billed: list[dict], threshold: float) -> tuple[dict, float] | None:
     """Closest cartelera entry to `title`, or None.
 
@@ -115,33 +134,81 @@ def best_match(title: str, year: int | None, billed: list[dict], threshold: floa
     return best
 
 
+PREF_FIELDS = ("experiences", "cinemas", "minHour", "weekdays")
+
+
+def merge_prefs(cfg: dict, movie: dict, billed_movie: dict) -> dict:
+    """Resolve one movie's preferences from three layers, most specific first.
+
+      1. the entry itself   — what /cine wrote for this exact movie
+      2. a matching rule    — config `rules`, keyed on title patterns
+      3. `defaults`         — everything else
+
+    Layer 2 exists because a film arriving from Letterboxd has no entry of its
+    own to carry preferences: `"dune" → IMAX` is the only way to say "whenever
+    this turns up, I only care about IMAX".
+
+    Fields merge individually, and only a value that is actually set wins — a
+    key that is absent or null inherits, while an empty list means "any".
+    """
+    prefs = {}
+    haystack = " ".join(
+        normalize(v)
+        for v in (
+            movie["slug"],
+            movie.get("title"),
+            billed_movie.get("name"),
+            billed_movie.get("originalName"),
+        )
+    )
+
+    layers = [movie.get("prefs") or {}]
+    for rule in cfg.get("rules") or []:
+        if any(p and normalize(p) in haystack for p in rule.get("match") or []):
+            layers.append(rule)
+    layers.append(cfg.get("defaults") or {})
+
+    for field in PREF_FIELDS:
+        for layer in layers:
+            if layer.get(field) is not None:
+                prefs[field] = layer[field]
+                break
+        else:
+            prefs[field] = [] if field in ("experiences", "cinemas") else None
+    return prefs
+
+
 def resolve(cfg: dict, extras_path: Path, log) -> list[dict]:
-    """Every movie to poll this run, as [{slug, title, source, imaxOnly}]."""
-    billed = cinepolis.cartelera(cfg["countryId"], cfg["cinemas"])
-    log(f"cartelera: {len(billed)} movie(s) booked at {len(cfg['cinemas'])} cinema(s)")
+    """Every movie to poll this run, as [{slug, title, source, prefs}]."""
+    every_cinema = all_cinemas(cfg, extras_path, log)
+    billed = cinepolis.cartelera(cfg["countryId"], every_cinema)
+    log(f"cartelera: {len(billed)} movie(s) booked at {len(every_cinema)} cinema(s)")
     by_slug = {m["id"]: m for m in billed}
     threshold = cfg.get("matchThreshold", 0.87)
 
     watched: dict[str, dict] = {}
 
-    def add(slug: str, title: str, source: str, force_imax: bool = False) -> None:
+    def add(slug: str, title: str, source: str, prefs: dict | None = None) -> None:
         # First source to claim a slug names it; manual pins are added first.
         if slug not in watched:
-            watched[slug] = {"slug": slug, "title": title, "source": source, "forceImax": force_imax}
-        elif force_imax:
-            watched[slug]["forceImax"] = True
+            watched[slug] = {"slug": slug, "title": title, "source": source, "prefs": prefs or {}}
+        elif prefs:
+            # A /cine entry's preferences still apply to a slug Letterboxd or a
+            # pin already claimed — otherwise choosing IMAX would silently do
+            # nothing for a film that is also on the watchlist.
+            watched[slug]["prefs"] = {**prefs, **watched[slug]["prefs"]}
 
     for slug in cfg.get("movies") or []:
         add(slug, (by_slug.get(slug) or {}).get("name") or slug, "pinned")
 
     for entry in load_extras(extras_path, log):
-        force_imax = bool(entry.get("imaxOnly"))
+        prefs = {f: entry[f] for f in PREF_FIELDS if entry.get(f) is not None}
         if entry.get("slug"):
-            add(entry["slug"], entry.get("title") or entry["slug"], "telegram", force_imax)
+            add(entry["slug"], entry.get("title") or entry["slug"], "telegram", prefs)
             continue
         hit = best_match(entry["query"], None, billed, threshold)
         if hit:
-            add(hit[0]["id"], hit[0].get("name") or hit[0]["id"], "telegram", force_imax)
+            add(hit[0]["id"], hit[0].get("name") or hit[0]["id"], "telegram", prefs)
 
     matched = 0
     for film in fetch_letterboxd(cfg, log):
@@ -151,14 +218,7 @@ def resolve(cfg: dict, extras_path: Path, log) -> list[dict]:
             add(hit[0]["id"], hit[0].get("name") or film["title"], "letterboxd")
     log(f"letterboxd: {matched} watchlist film(s) are in the cartelera")
 
-    # A movie is IMAX-only if /cine marked it so, or if any config pattern hits
-    # its slug or either of its titles.
-    patterns = [normalize(p) for p in (cfg.get("imaxOnly") or [])]
     for slug, movie in watched.items():
-        billed_movie = by_slug.get(slug) or {}
-        haystack = " ".join(
-            normalize(v) for v in (slug, billed_movie.get("name"), billed_movie.get("originalName"), movie["title"])
-        )
-        movie["imaxOnly"] = movie.pop("forceImax", False) or any(p and p in haystack for p in patterns)
+        movie["prefs"] = merge_prefs(cfg, movie, by_slug.get(slug) or {})
 
     return sorted(watched.values(), key=lambda m: m["slug"])

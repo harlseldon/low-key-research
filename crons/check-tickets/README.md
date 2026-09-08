@@ -11,10 +11,18 @@ What to watch comes from three places, merged every run:
 | 🟠 letterboxd | your Letterboxd watchlist, read through the local bridge |
 | 💬 telegram | titles added with movie-bot's `/cine` command |
 
-Most films are worth seeing in any format at Perisur, so the default filter
-passes every showtime there. A few are only worth it in IMAX — those are listed
-in `imaxOnly` and get a stricter rule instead: IMAX only, 17:00 or later, and
-Universidad joins Perisur as somewhere worth going.
+Every movie carries its own preferences — which formats, which cinemas, how late
+— resolved from three layers, most specific winning, field by field:
+
+| | |
+|---|---|
+| 1. the entry | what `/cine` wrote for that exact film |
+| 2. a `rule` | config patterns: *any* "dune" that appears → IMAX only |
+| 3. `defaults` | everything else → any format, at Perisur |
+
+Layer 2 exists because a film arriving from **Letterboxd has no entry of its
+own** to carry preferences. `"dune" → IMAX` is the only way to say "whenever this
+turns up, I only care about IMAX".
 
 Only **newly appeared** showtimes are reported. Every showtime already seen is
 recorded in `state/seen.json` by its `sessionId`, so a normal run is silent.
@@ -176,34 +184,35 @@ Everything lives in `config.json`:
 {
   "countryId": "MX",
   "timezone": "America/Mexico_City",
-  "cinemas": ["cinepolis-perisur-cdmx", "cinepolis-universidad-cdmx"],
 
-  "letterboxd": {
-    "enabled": true,
-    "bridgeUrl": "http://127.0.0.1:5000",
-    "user": "seldon_hr",
-    "list": "watchlist",
-    "timeout": 180
-  },
+  "cinemaChoices": [
+    { "id": "cinepolis-perisur-cdmx",          "name": "Perisur" },
+    { "id": "cinepolis-universidad-cdmx",      "name": "Universidad" },
+    { "id": "cinepolis-satelite-cdmx",         "name": "Satélite" },
+    { "id": "cinepolis-forum-buenavista-cdmx", "name": "Fórum Buenavista" }
+  ],
+
+  "letterboxd": { "enabled": true, "bridgeUrl": "http://127.0.0.1:5000",
+                  "user": "seldon_hr", "list": "watchlist", "timeout": 180 },
 
   "extrasFile": "state/cine-watchlist.json",
   "movies": ["la-odisea"],
-  "imaxOnly": ["odisea", "odyssey", "dune"],
 
-  "filters": {
-    "default": {
-      "experience": "",
-      "minHour": null,
-      "weekdays": null,
-      "cinemas": ["cinepolis-perisur-cdmx"]
-    },
-    "imax": {
-      "experience": "IMAX",
-      "minHour": 17,
-      "weekdays": null,
-      "cinemas": ["cinepolis-perisur-cdmx", "cinepolis-universidad-cdmx"]
-    }
+  "defaults": {
+    "experiences": [],
+    "cinemas": ["cinepolis-perisur-cdmx"],
+    "minHour": null,
+    "weekdays": null
   },
+
+  "rules": [
+    {
+      "match": ["odisea", "odyssey", "dune", "duna"],
+      "experiences": ["IMAX"],
+      "cinemas": ["cinepolis-perisur-cdmx", "cinepolis-universidad-cdmx"],
+      "minHour": 17
+    }
+  ],
 
   "matchThreshold": 0.87
 }
@@ -214,27 +223,33 @@ Everything lives in `config.json`:
 - `letterboxd` — see below. Set `enabled: false` to watch only pins and `/cine`.
 - `list` — `watchlist`, or `list/<list-slug>` for a named Letterboxd list.
 - `extrasFile` — where movie-bot's `/cine` writes. Relative to this directory.
-- `imaxOnly` — **title patterns**, not slugs. A movie gets the `filters.imax`
-  rule if any pattern appears in its slug or in either of its titles. Patterns
-  are used rather than slugs because an unreleased film has no slug yet —
-  `"dune"` will match Dune 3 the day Cinépolis books it.
-- `filters.default` / `filters.imax` — the two rules. Each takes:
-  - `experience` — substring matched against `experience` + `format`, so `"4DX"`,
-    `"2D"`, or `""` (no filter) all work.
+- `cinemaChoices` — the shortlist `/cine` offers in its wizard. **Only a menu**:
+  listing a cinema here does not watch it, so add freely. The bot filters it to
+  cinemas that actually have the chosen experience.
+- `defaults` and `rules` — preference layers 3 and 2. Both take the same fields:
+  - `experiences` — **any-of** list matched against `experience` + `format`, e.g.
+    `["IMAX", "4DX"]` reports either. `[]` means any format at all.
+  - `cinemas` — where this movie is worth seeing.
   - `minHour` — local hour, `null` to disable.
   - `weekdays` — Python weekday numbers (Mon=0 … Sun=6), e.g. `[5, 6]` for
     weekends only. `null` means every day.
-  - `cinemas` — which cinemas this rule cares about; omit to use every cinema in
-    the top-level `cinemas`. Universidad is listed **only** under `imax`, so it
-    is reported for an IMAX booking and ignored for a Tradicional one, while
-    Perisur is worth the trip either way.
-
-The top-level `cinemas` stays the union of both rules: it is what the cartelera
-is fetched for, so a film is still *discovered* at a cinema that only the IMAX
-rule will act on.
+- `rules[].match` — **title patterns**, not slugs. The rule applies if any
+  pattern appears in the movie's slug or either of its titles. Patterns rather
+  than slugs because an unreleased film has no slug yet: `"dune"` will match Dune
+  3 the day Cinépolis books it, and `"duna"` covers a Spanish-only booking.
 - `matchThreshold` — 0–1 similarity needed to call a title a match. Raise it if
   you get false positives, lower it if a film you expected was missed. Check the
   effect with `--resolve`.
+
+Fields merge one at a time, so a `/cine` entry that sets only an hour still picks
+up its rule's formats. A value counts as *set* when it is present and not null —
+which is why `cinemas: null` on an entry means "use the default" while
+`experiences: []` means "any format was chosen deliberately".
+
+The cartelera is fetched for the union of every cinema any layer names, so a film
+is still *discovered* somewhere only one rule will act on. `cinemaChoices` is
+deliberately excluded from that union — being on the menu is not the same as
+being watched.
 
 ### The Letterboxd bridge
 
@@ -284,10 +299,23 @@ you need one of them.
 
 ### Adding movies from Telegram
 
-`/cine <title>` in movie-bot appends to `state/cine-watchlist.json`, which this
-script reads every run. The bot writes, the cron reads — see `../../../movie-bot`.
+`/cine <title>` in movie-bot walks a short wizard — film, formats, cinemas,
+earliest time — and appends the result to `state/cine-watchlist.json`, which this
+script reads every run. The bot writes, the cron reads; see `../../../movie-bot`.
 Entries with no `slug` are matched by title against the cartelera on every run,
 so a film that has not opened yet waits there until it does.
+
+The bot also mounts this `config.json` read-only, to offer `cinemaChoices` in the
+wizard. Nothing writes to it — the shortlist stays yours to edit here.
+
+### Why a JSON file and not a database
+
+The scale is a few dozen entries, one writer (the bot) and one reader (the cron),
+and writes are already atomic via tmp+rename. A file also stays diffable next to
+the config it extends. A database would earn its place once several people track
+their own lists, or once notification history is worth keeping — and the answer
+then is SQLite, not a server. That migration stays cheap because every read and
+write already goes through `watchlist.py` here and `cine.py` in the bot.
 
 ### All 15 IMAX cinemas in Mexico
 

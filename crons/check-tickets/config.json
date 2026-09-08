@@ -1,7 +1,13 @@
 {
   "countryId": "MX",
   "timezone": "America/Mexico_City",
-  "cinemas": ["cinepolis-perisur-cdmx", "cinepolis-universidad-cdmx"],
+
+  "cinemaChoices": [
+    { "id": "cinepolis-perisur-cdmx",          "name": "Perisur" },
+    { "id": "cinepolis-universidad-cdmx",      "name": "Universidad" },
+    { "id": "cinepolis-satelite-cdmx",         "name": "Satélite" },
+    { "id": "cinepolis-forum-buenavista-cdmx", "name": "Fórum Buenavista" }
+  ],
 
   "letterboxd": {
     "enabled": true,
@@ -15,22 +21,21 @@
 
   "movies": ["la-odisea"],
 
-  "imaxOnly": ["odisea", "odyssey", "dune", "duna"],
-
-  "filters": {
-    "default": {
-      "experience": "",
-      "minHour": null,
-      "weekdays": null,
-      "cinemas": ["cinepolis-perisur-cdmx"]
-    },
-    "imax": {
-      "experience": "IMAX",
-      "minHour": 17,
-      "weekdays": null,
-      "cinemas": ["cinepolis-perisur-cdmx", "cinepolis-universidad-cdmx"]
-    }
+  "defaults": {
+    "experiences": [],
+    "cinemas": ["cinepolis-perisur-cdmx"],
+    "minHour": null,
+    "weekdays": null
   },
+
+  "rules": [
+    {
+      "match": ["odisea", "odyssey", "dune", "duna"],
+      "experiences": ["IMAX"],
+      "cinemas": ["cinepolis-perisur-cdmx", "cinepolis-universidad-cdmx"],
+      "minHour": 17
+    }
+  ],
 
   "matchThreshold": 0.87
 }

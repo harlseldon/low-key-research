@@ -9,9 +9,9 @@ What to watch comes from three places (see watchlist.py): slugs pinned in
 config.json, your Letterboxd watchlist via the local bridge, and titles added
 from Telegram with movie-bot's /cine command.
 
-Most films are worth seeing in any format, so the default filter lets every
-showtime through. A few are worth seeing only in IMAX — list those in
-config.json's `imaxOnly` and they get the stricter `filters.imax` rule instead.
+Each movie carries its own preferences — which formats, which cinemas, how late
+— resolved from three layers: the entry /cine wrote, any matching config `rule`,
+then `defaults`. See watchlist.merge_prefs.
 """
 
 from __future__ import annotations
@@ -40,39 +40,36 @@ def log(msg: str) -> None:
     print(f"[{stamp}] {msg}", file=sys.stderr)
 
 
-def rule_for(movie: dict, cfg: dict) -> dict:
-    filters = cfg.get("filters") or {}
-    return filters.get("imax" if movie.get("imaxOnly") else "default") or {}
+def matches(show: dict, prefs: dict) -> bool:
+    """Does one showtime satisfy a movie's preferences?
 
-
-def cinemas_for(rule: dict, cfg: dict) -> list[str]:
-    """Which cinemas this rule cares about.
-
-    Not every cinema is worth the trip for every film — Universidad is only
-    listed under the IMAX rule, so a Tradicional booking there is ignored while
-    an IMAX one is reported. Falls back to every configured cinema.
+    `experiences` is any-of: ["IMAX", "4DX"] reports a showtime in either. An
+    empty list means any format at all, which is the common case.
     """
-    return rule.get("cinemas") or cfg["cinemas"]
-
-
-def matches(show: dict, rule: dict) -> bool:
-    wanted = (rule.get("experience") or "").upper()
+    wanted = [e.upper() for e in (prefs.get("experiences") or []) if e]
     if wanted:
         found = f"{show.get('experience') or ''} {show.get('format') or ''}".upper()
-        if wanted not in found:
+        if not any(w in found for w in wanted):
             return False
 
     when = datetime.fromisoformat(show["datetime"])
 
-    min_hour = rule.get("minHour")
+    min_hour = prefs.get("minHour")
     if min_hour is not None and when.hour < min_hour:
         return False
 
-    weekdays = rule.get("weekdays")
+    weekdays = prefs.get("weekdays")
     if weekdays and when.weekday() not in weekdays:
         return False
 
     return True
+
+
+def describe(prefs: dict) -> str:
+    """One-line summary of a movie's preferences, for logs and Telegram."""
+    exps = "/".join(prefs.get("experiences") or []) or "any format"
+    hour = f", from {prefs['minHour']:02d}:00" if prefs.get("minHour") is not None else ""
+    return f"{exps}{hour}"
 
 
 def load_state() -> dict:
@@ -111,6 +108,11 @@ MONTHS_ES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct
 SOURCE_ICON = {"pinned": "📌", "letterboxd": "🟠", "telegram": "💬"}
 
 
+def short_cinema(cinema_id: str) -> str:
+    """`cinepolis-forum-buenavista-cdmx` → `forum-buenavista`, for compact logs."""
+    return cinema_id.replace("cinepolis-", "").removesuffix("-cdmx")
+
+
 def stamp_es(when: datetime) -> str:
     """strftime is locale-dependent, so build the Spanish label by hand."""
     return f"{DAYS_ES[when.weekday()]} {when.day:02d} {MONTHS_ES[when.month - 1]} · {when:%H:%M}"
@@ -133,7 +135,8 @@ def format_message(shows: list[dict], movies: dict[str, dict], names: dict[str, 
     for movie_id, movie_shows in sorted(by_movie.items(), key=lambda kv: movies[kv[0]]["title"]):
         movie = movies[movie_id]
         icon = SOURCE_ICON.get(movie["source"], "🎞")
-        tag = " · <i>solo IMAX</i>" if movie.get("imaxOnly") else ""
+        exps = movie["prefs"].get("experiences") or []
+        tag = f" · <i>solo {html.escape('/'.join(exps))}</i>" if exps else ""
         lines.append(f"\n{icon} <b>{html.escape(movie['title'])}</b>{tag}")
 
         # Soonest first, so the ones that survive the cap are the useful ones.
@@ -259,11 +262,10 @@ def main() -> int:
 
     if args.resolve:
         for movie in watched:
-            rule = rule_for(movie, cfg)
-            flag = "IMAX-only" if movie.get("imaxOnly") else "any format"
-            where = ", ".join(c.replace("cinepolis-", "").replace("-cdmx", "") for c in cinemas_for(rule, cfg))
-            print(f"{movie['source']:<11} {movie['slug']:<44} {flag:<10} "
-                  f"minHour={str(rule.get('minHour')):<4} [{where}]  {movie['title']}")
+            prefs = movie["prefs"]
+            where = ", ".join(short_cinema(c) for c in prefs["cinemas"])
+            print(f"{movie['source']:<11} {movie['slug']:<44} "
+                  f"{describe(prefs):<22} [{where}]  {movie['title']}")
         log(f"{len(watched)} movie(s) would be polled")
         return 0
 
@@ -277,17 +279,20 @@ def main() -> int:
 
     wanted: list[dict] = []
     for movie in watched:
-        rule = rule_for(movie, cfg)
+        prefs = movie["prefs"]
+        if not prefs["cinemas"]:
+            log(f"  {movie['slug']}: no cinemas configured, skipped")
+            continue
         try:
             shows = cinepolis.showtimes(
-                cfg["countryId"], movie["slug"], cinemas_for(rule, cfg), cfg["timezone"]
+                cfg["countryId"], movie["slug"], prefs["cinemas"], cfg["timezone"]
             )
         except Exception as exc:
             # One bad slug must not cost us the other movies' showtimes.
             log(f"warning: {movie['slug']}: {exc}")
             continue
-        hits = [s for s in shows if matches(s, rule)]
-        log(f"  {movie['slug']}: {len(hits)}/{len(shows)} showtime(s) match")
+        hits = [s for s in shows if matches(s, prefs)]
+        log(f"  {movie['slug']}: {len(hits)}/{len(shows)} showtime(s) match ({describe(prefs)})")
         wanted.extend(hits)
 
     new = [s for s in wanted if s["sessionId"] not in state["seen"]]
@@ -308,7 +313,7 @@ def main() -> int:
         log(f"seeded {len(new)} showtime(s) without notifying")
     else:
         try:
-            names = cinepolis.cinema_names(cfg["countryId"], cfg["cinemas"])
+            names = cinepolis.cinema_names(cfg["countryId"], sorted({s["cinemaId"] for s in new}))
         except Exception as exc:  # names are cosmetic, never fail the run over them
             log(f"warning: cinema name lookup failed ({exc})")
             names = {}
