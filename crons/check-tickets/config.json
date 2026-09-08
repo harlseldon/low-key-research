@@ -1,9 +1,36 @@
 {
   "countryId": "MX",
   "timezone": "America/Mexico_City",
-  "movies": ["la-odisea"],
   "cinemas": ["cinepolis-perisur-cdmx", "cinepolis-universidad-cdmx"],
-  "experience": "IMAX",
-  "minHour": 17,
-  "weekdays": null
+
+  "letterboxd": {
+    "enabled": true,
+    "bridgeUrl": "http://127.0.0.1:5000",
+    "user": "seldon_hr",
+    "list": "watchlist",
+    "timeout": 180
+  },
+
+  "extrasFile": "state/cine-watchlist.json",
+
+  "movies": ["la-odisea"],
+
+  "imaxOnly": ["odisea", "odyssey", "dune", "duna"],
+
+  "filters": {
+    "default": {
+      "experience": "",
+      "minHour": null,
+      "weekdays": null,
+      "cinemas": ["cinepolis-perisur-cdmx"]
+    },
+    "imax": {
+      "experience": "IMAX",
+      "minHour": 17,
+      "weekdays": null,
+      "cinemas": ["cinepolis-perisur-cdmx", "cinepolis-universidad-cdmx"]
+    }
+  },
+
+  "matchThreshold": 0.87
 }

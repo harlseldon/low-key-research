@@ -3,11 +3,15 @@
 # requires-python = ">=3.11"
 # dependencies = ["curl_cffi>=0.7"]
 # ///
-"""Watch Cinépolis for new IMAX showtimes and push them to Telegram.
+"""Watch Cinépolis for new showtimes of the movies you want, push to Telegram.
 
-Reads config.json next to this file, queries the Cinépolis GraphQL billboard
-API, keeps a seen-sessions state file, and notifies only about showtimes it has
-never reported before.
+What to watch comes from three places (see watchlist.py): slugs pinned in
+config.json, your Letterboxd watchlist via the local bridge, and titles added
+from Telegram with movie-bot's /cine command.
+
+Most films are worth seeing in any format, so the default filter lets every
+showtime through. A few are worth seeing only in IMAX — list those in
+config.json's `imaxOnly` and they get the stricter `filters.imax` rule instead.
 """
 
 from __future__ import annotations
@@ -23,54 +27,12 @@ from pathlib import Path
 
 from curl_cffi import requests
 
+import cinepolis
+import watchlist
+
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
 STATE_PATH = HERE / "state" / "seen.json"
-
-BILLBOARD_URL = "https://api-g.cinepolis.com/v1/billboards/graphql"
-# Public web-client key, extracted from the cinepolis.com JS bundle.
-API_KEY = "lQM6Mkvri1iHksKKCfpAiwGXq0YUZA7Nn6XAXRPr4i13LwXo"
-
-# Cloudflare rejects plain curl/requests on TLS fingerprint, so every call goes
-# through curl_cffi's Chrome impersonation.
-IMPERSONATE = "chrome"
-
-BILLBOARD_QUERY = """
-query Billboard($countryId: String!, $movieId: String!, $cinemas: String!, $timezone: String) {
-  billboard(countryId: $countryId, movieId: $movieId, cinemas: $cinemas, timezone: $timezone) {
-    dates
-    schedules {
-      cinemaId
-      cityId
-      movieId
-      dates {
-        date
-        languages {
-          language
-          displayLanguage
-          showtimes {
-            format { name }
-            experience { name }
-            sessionId
-            datetime
-            screen
-            availability
-          }
-        }
-      }
-    }
-  }
-}
-"""
-
-CINEMAS_QUERY = """
-query Cinemas($country_id: String!, $cinemas: String!) {
-  cinemasById(country_id: $country_id, cinemas: $cinemas) {
-    edges { node { id name cityId } }
-  }
-}
-"""
-LOCATIONS_URL = "https://api-g.cinepolis.com/shared-services/locations/graphql"
 
 
 def log(msg: str) -> None:
@@ -78,72 +40,23 @@ def log(msg: str) -> None:
     print(f"[{stamp}] {msg}", file=sys.stderr)
 
 
-def graphql(url: str, query: str, variables: dict) -> dict:
-    resp = requests.post(
-        url,
-        json={"query": query, "variables": variables},
-        headers={
-            "x-apikey": API_KEY,
-            "Content-Type": "application/json",
-            "Origin": "https://cinepolis.com",
-            "Referer": "https://cinepolis.com/",
-        },
-        impersonate=IMPERSONATE,
-        timeout=60,
-    )
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code} from {url}: {resp.text[:200]}")
-    payload = resp.json()
-    if payload.get("errors"):
-        raise RuntimeError(f"GraphQL errors from {url}: {json.dumps(payload['errors'])[:400]}")
-    return payload["data"]
+def rule_for(movie: dict, cfg: dict) -> dict:
+    filters = cfg.get("filters") or {}
+    return filters.get("imax" if movie.get("imaxOnly") else "default") or {}
 
 
-def cinema_names(country_id: str, cinemas: list[str]) -> dict[str, str]:
-    """Map cinema ids to display names; fall back to the id if lookup fails."""
-    try:
-        data = graphql(LOCATIONS_URL, CINEMAS_QUERY, {"country_id": country_id, "cinemas": ",".join(cinemas)})
-        return {e["node"]["id"]: e["node"]["name"] for e in data["cinemasById"]["edges"]}
-    except Exception as exc:  # names are cosmetic, never fail the run over them
-        log(f"warning: cinema name lookup failed ({exc})")
-        return {}
+def cinemas_for(rule: dict, cfg: dict) -> list[str]:
+    """Which cinemas this rule cares about.
+
+    Not every cinema is worth the trip for every film — Universidad is only
+    listed under the IMAX rule, so a Tradicional booking there is ignored while
+    an IMAX one is reported. Falls back to every configured cinema.
+    """
+    return rule.get("cinemas") or cfg["cinemas"]
 
 
-def fetch_showtimes(cfg: dict, movie_id: str) -> list[dict]:
-    data = graphql(
-        BILLBOARD_URL,
-        BILLBOARD_QUERY,
-        {
-            "countryId": cfg["countryId"],
-            "movieId": movie_id,
-            "cinemas": ",".join(cfg["cinemas"]),
-            "timezone": cfg["timezone"],
-        },
-    )
-    billboard = data.get("billboard") or {}
-    out = []
-    for schedule in billboard.get("schedules") or []:
-        for day in schedule.get("dates") or []:
-            for lang in day.get("languages") or []:
-                for show in lang.get("showtimes") or []:
-                    out.append(
-                        {
-                            "sessionId": show["sessionId"],
-                            "movieId": movie_id,
-                            "cinemaId": schedule["cinemaId"],
-                            "date": day["date"],
-                            "datetime": show["datetime"],
-                            "screen": show.get("screen"),
-                            "format": (show.get("format") or {}).get("name"),
-                            "experience": (show.get("experience") or {}).get("name"),
-                            "language": lang.get("displayLanguage") or lang.get("language"),
-                        }
-                    )
-    return out
-
-
-def matches(show: dict, cfg: dict) -> bool:
-    wanted = (cfg.get("experience") or "").upper()
+def matches(show: dict, rule: dict) -> bool:
+    wanted = (rule.get("experience") or "").upper()
     if wanted:
         found = f"{show.get('experience') or ''} {show.get('format') or ''}".upper()
         if wanted not in found:
@@ -151,11 +64,11 @@ def matches(show: dict, cfg: dict) -> bool:
 
     when = datetime.fromisoformat(show["datetime"])
 
-    min_hour = cfg.get("minHour")
+    min_hour = rule.get("minHour")
     if min_hour is not None and when.hour < min_hour:
         return False
 
-    weekdays = cfg.get("weekdays")
+    weekdays = rule.get("weekdays")
     if weekdays and when.weekday() not in weekdays:
         return False
 
@@ -195,38 +108,60 @@ def prune(seen: dict) -> dict:
 DAYS_ES = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
 MONTHS_ES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
 
+SOURCE_ICON = {"pinned": "📌", "letterboxd": "🟠", "telegram": "💬"}
+
 
 def stamp_es(when: datetime) -> str:
     """strftime is locale-dependent, so build the Spanish label by hand."""
     return f"{DAYS_ES[when.weekday()]} {when.day:02d} {MONTHS_ES[when.month - 1]} · {when:%H:%M}"
 
 
-def format_message(shows: list[dict], names: dict[str, str], cfg: dict) -> str:
-    label = cfg.get("experience") or "nuevas"
-    lines = [f"🎬 <b>{len(shows)} nueva(s) función(es) {html.escape(label)}</b>"]
-    multi_movie = len(cfg["movies"]) > 1
+# Telegram rejects a sendMessage body over 4096 characters, and a film that
+# has just opened can easily bring 40+ showtimes across five days.
+MAX_SHOWS_PER_MOVIE = 12
 
-    by_cinema: dict[str, list[dict]] = {}
-    for show in shows:
-        by_cinema.setdefault(show["cinemaId"], []).append(show)
 
-    for cinema_id, group in sorted(by_cinema.items()):
-        name = names.get(cinema_id, cinema_id)
-        lines.append(f"\n📍 <b>{html.escape(name)}</b>")
-        for show in sorted(group, key=lambda s: s["datetime"]):
-            stamp = stamp_es(datetime.fromisoformat(show["datetime"]))
-            bits = [b for b in (show.get("experience"), show.get("format"), show.get("language")) if b]
-            movie = f"{show['movieId']} — " if multi_movie else ""
-            lines.append(
-                f"  • {html.escape(stamp)} — {html.escape(movie + ' / '.join(bits))} (sala {show.get('screen')})"
-            )
-
-    movies = sorted({s["movieId"] for s in shows})
+def format_message(shows: list[dict], movies: dict[str, dict], names: dict[str, str], cfg: dict) -> str:
+    """Group by movie, then by cinema — several movies can now fire at once."""
+    lines = [f"🎬 <b>{len(shows)} nueva(s) función(es)</b>"]
     country = cfg["countryId"].lower()
-    for movie_id in movies:
-        lines.append(f"\n🔗 https://cinepolis.com/{country}/pelicula/{movie_id}")
 
-    return "\n".join(lines)
+    by_movie: dict[str, list[dict]] = {}
+    for show in shows:
+        by_movie.setdefault(show["movieId"], []).append(show)
+
+    for movie_id, movie_shows in sorted(by_movie.items(), key=lambda kv: movies[kv[0]]["title"]):
+        movie = movies[movie_id]
+        icon = SOURCE_ICON.get(movie["source"], "🎞")
+        tag = " · <i>solo IMAX</i>" if movie.get("imaxOnly") else ""
+        lines.append(f"\n{icon} <b>{html.escape(movie['title'])}</b>{tag}")
+
+        # Soonest first, so the ones that survive the cap are the useful ones.
+        shown = sorted(movie_shows, key=lambda s: s["datetime"])
+        dropped = max(0, len(shown) - MAX_SHOWS_PER_MOVIE)
+        shown = shown[:MAX_SHOWS_PER_MOVIE]
+
+        by_cinema: dict[str, list[dict]] = {}
+        for show in shown:
+            by_cinema.setdefault(show["cinemaId"], []).append(show)
+
+        for cinema_id, group in sorted(by_cinema.items()):
+            lines.append(f"  📍 {html.escape(names.get(cinema_id, cinema_id))}")
+            for show in sorted(group, key=lambda s: s["datetime"]):
+                stamp = stamp_es(datetime.fromisoformat(show["datetime"]))
+                bits = [b for b in (show.get("experience"), show.get("format"), show.get("language")) if b]
+                lines.append(
+                    f"    • {html.escape(stamp)} — {html.escape(' / '.join(bits))} (sala {show.get('screen')})"
+                )
+
+        if dropped:
+            lines.append(f"  <i>… y {dropped} función(es) más</i>")
+        lines.append(f"  🔗 https://cinepolis.com/{country}/pelicula/{movie_id}")
+
+    text = "\n".join(lines)
+    if len(text) > 4000:  # last-resort guard: many movies at once
+        text = text[:3900].rsplit("\n", 1)[0] + "\n\n<i>… mensaje truncado</i>"
+    return text
 
 
 def notify_telegram(text: str) -> None:
@@ -243,7 +178,7 @@ def notify_telegram(text: str) -> None:
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         },
-        impersonate=IMPERSONATE,
+        impersonate=cinepolis.IMPERSONATE,
         timeout=30,
     )
     if resp.status_code != 200:
@@ -262,7 +197,7 @@ def find_chat_id() -> None:
 
     resp = requests.get(
         f"https://api.telegram.org/bot{token}/getUpdates",
-        impersonate=IMPERSONATE,
+        impersonate=cinepolis.IMPERSONATE,
         timeout=30,
     )
     payload = resp.json()
@@ -294,6 +229,7 @@ def find_chat_id() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="print matches, send nothing, write nothing")
+    parser.add_argument("--resolve", action="store_true", help="print the watch list and exit; fetches no showtimes")
     parser.add_argument("--seed", action="store_true", help="record current showtimes as seen without notifying")
     parser.add_argument("--notify-first-run", action="store_true", help="notify even when the state file is new")
     parser.add_argument("--test-telegram", action="store_true", help="send a test message and exit")
@@ -317,25 +253,51 @@ def main() -> int:
     os.environ["TZ"] = cfg["timezone"]
     time.tzset()
 
+    extras_path = HERE / cfg.get("extrasFile", "state/cine-watchlist.json")
+    watched = watchlist.resolve(cfg, extras_path, log)
+    movies = {m["slug"]: m for m in watched}
+
+    if args.resolve:
+        for movie in watched:
+            rule = rule_for(movie, cfg)
+            flag = "IMAX-only" if movie.get("imaxOnly") else "any format"
+            where = ", ".join(c.replace("cinepolis-", "").replace("-cdmx", "") for c in cinemas_for(rule, cfg))
+            print(f"{movie['source']:<11} {movie['slug']:<44} {flag:<10} "
+                  f"minHour={str(rule.get('minHour')):<4} [{where}]  {movie['title']}")
+        log(f"{len(watched)} movie(s) would be polled")
+        return 0
+
+    if not watched:
+        log("nothing to watch — no pins, no watchlist matches, no /cine entries")
+        return 0
+    log(f"watching {len(watched)} movie(s): {', '.join(m['slug'] for m in watched)}")
+
     state = load_state()
     first_run = not state["seen"]
 
-    shows = []
-    for movie_id in cfg["movies"]:
-        shows.extend(fetch_showtimes(cfg, movie_id))
-    log(f"fetched {len(shows)} showtimes for {len(cfg['movies'])} movie(s)")
-
-    wanted = [s for s in shows if matches(s, cfg)]
-    log(f"{len(wanted)} match the {cfg.get('experience')} / minHour={cfg.get('minHour')} filter")
+    wanted: list[dict] = []
+    for movie in watched:
+        rule = rule_for(movie, cfg)
+        try:
+            shows = cinepolis.showtimes(
+                cfg["countryId"], movie["slug"], cinemas_for(rule, cfg), cfg["timezone"]
+            )
+        except Exception as exc:
+            # One bad slug must not cost us the other movies' showtimes.
+            log(f"warning: {movie['slug']}: {exc}")
+            continue
+        hits = [s for s in shows if matches(s, rule)]
+        log(f"  {movie['slug']}: {len(hits)}/{len(shows)} showtime(s) match")
+        wanted.extend(hits)
 
     new = [s for s in wanted if s["sessionId"] not in state["seen"]]
 
     if args.dry_run:
-        for show in sorted(wanted, key=lambda s: s["datetime"]):
-            flag = "NEW " if show["sessionId"] in {n["sessionId"] for n in new} else "    "
-            print(f"{flag}{show['cinemaId']:34} {show['datetime']} sala {show['screen']:>3} "
-                  f"{show.get('experience')}/{show.get('format')} [{show['sessionId']}]")
-        log(f"dry run: {len(new)} would be reported as new")
+        for show in sorted(wanted, key=lambda s: (s["movieId"], s["datetime"])):
+            flag = "NEW " if show["sessionId"] not in state["seen"] else "    "
+            print(f"{flag}{show['movieId']:<34} {show['cinemaId']:<34} {show['datetime']} "
+                  f"sala {show['screen']:>3} {show.get('experience')}/{show.get('format')} [{show['sessionId']}]")
+        log(f"dry run: {len(new)} of {len(wanted)} would be reported as new")
         return 0
 
     silent = args.seed or (first_run and not args.notify_first_run)
@@ -345,8 +307,12 @@ def main() -> int:
     elif silent:
         log(f"seeded {len(new)} showtime(s) without notifying")
     else:
-        names = cinema_names(cfg["countryId"], cfg["cinemas"])
-        notify_telegram(format_message(new, names, cfg))
+        try:
+            names = cinepolis.cinema_names(cfg["countryId"], cfg["cinemas"])
+        except Exception as exc:  # names are cosmetic, never fail the run over them
+            log(f"warning: cinema name lookup failed ({exc})")
+            names = {}
+        notify_telegram(format_message(new, movies, names, cfg))
         log(f"notified {len(new)} new showtime(s)")
 
     for show in wanted:
