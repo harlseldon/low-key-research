@@ -164,6 +164,12 @@ def format_message(shows: list[dict], movies: dict[str, dict], names: dict[str, 
     text = "\n".join(lines)
     if len(text) > 4000:  # last-resort guard: many movies at once
         text = text[:3900].rsplit("\n", 1)[0] + "\n\n<i>… mensaje truncado</i>"
+
+    # These alerts and the /cine command live on two different bots, so say
+    # which one takes commands — appended after truncation so it always shows.
+    bot = cfg.get("commandBot")
+    if bot:
+        text += f"\n\n➕ ¿Falta una peli? <code>/cine</code> en {html.escape(bot)}"
     return text
 
 

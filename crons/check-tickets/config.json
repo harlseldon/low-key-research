@@ -19,6 +19,8 @@
 
   "extrasFile": "state/cine-watchlist.json",
 
+  "commandBot": "@TarantionMovieBot",
+
   "movies": ["la-odisea"],
 
   "defaults": {

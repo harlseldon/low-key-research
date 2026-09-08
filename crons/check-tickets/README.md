@@ -223,6 +223,10 @@ Everything lives in `config.json`:
 - `letterboxd` — see below. Set `enabled: false` to watch only pins and `/cine`.
 - `list` — `watchlist`, or `list/<list-slug>` for a named Letterboxd list.
 - `extrasFile` — where movie-bot's `/cine` writes. Relative to this directory.
+- `commandBot` — the bot that answers `/cine`, named in a footer on every alert.
+  These notifications are *sent* by the token in `.env`, which is a different bot
+  from the one that *listens*, so the footer says where commands go. Set it to
+  `null` if you ever put both on one bot.
 - `cinemaChoices` — the shortlist `/cine` offers in its wizard. **Only a menu**:
   listing a cinema here does not watch it, so add freely. The bot filters it to
   cinemas that actually have the chosen experience.
