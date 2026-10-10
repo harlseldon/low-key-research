@@ -17,6 +17,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
+import cineteca
 import cinepolis
 
 HERE = Path(__file__).resolve().parent
@@ -57,14 +58,18 @@ def cinema_choices() -> list[dict]:
     if not choices:
         return []
     if _cinema_cache is None:
+        # Cineteca has no premium formats at all, and is not in the Cinépolis
+        # locations API — so it is answered locally rather than asked about.
+        cinepolis_ids = [c["id"] for c in choices if not cineteca.owns(c["id"])]
         try:
-            _cinema_cache = cinepolis.cinema_experiences(
-                country(), [c["id"] for c in choices])
+            _cinema_cache = cinepolis.cinema_experiences(country(), cinepolis_ids) \
+                if cinepolis_ids else {}
         except Exception:
             # Unknown capabilities: offer every cinema rather than none.
             _cinema_cache = {}
     for choice in choices:
-        choice["experiences"] = _cinema_cache.get(choice["id"], [])
+        choice["experiences"] = [] if cineteca.owns(choice["id"]) \
+            else _cinema_cache.get(choice["id"], [])
     return choices
 
 
@@ -83,6 +88,11 @@ def cinemas_for(experiences: list[str]) -> list[dict]:
         return choices
     wanted = {e.upper() for e in experiences}
     return [c for c in choices if wanted & {x.upper() for x in c["experiences"]}]
+
+
+def chain_of(venue_id: str) -> str:
+    """Which chain a venue belongs to, for grouping the picker's buttons."""
+    return cineteca.CHAIN if cineteca.owns(venue_id) else cinepolis.CHAIN
 
 
 def search(term: str) -> list[dict]:

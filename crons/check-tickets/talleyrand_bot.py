@@ -78,7 +78,7 @@ def cmd_start(m):
         "I watch Cinépolis and message you when new showtimes appear for the "
         "films you care about.\n\n"
         "• <code>/cine &lt;title&gt;</code> — watch for it in cinemas\n"
-        "• <code>/cine</code> — show the watchlist, with buttons to remove\n"
+        "• <code>/cine</code> — show the watchlist, with buttons to edit or remove\n"
         "• just type a title — same as /cine\n\n"
         "<i>Your Letterboxd watchlist is already checked automatically; this "
         "list is for anything extra.</i>")
@@ -155,9 +155,13 @@ def _render_cine(chat):
         waiting = "  ⏳ <i>not in cartelera yet</i>" if not e.get("slug") else ""
         lines.append(f"{i}. <b>{html.escape(e.get('title') or e['query'])}</b>{waiting}\n"
                      f"    <i>{html.escape(cine.describe(e))}</i>")
-        kb.add(types.InlineKeyboardButton(
-            f"🗑 {i}. {e.get('title') or e.get('query')}"[:60],
-            callback_data="cx:" + _token({"key": cine._key(e)})))
+        label = (e.get("title") or e.get("query") or "")[:22]
+        kb.row(
+            types.InlineKeyboardButton(
+                f"✏️ {i}. {label}", callback_data="ce:" + _token({"key": cine._key(e)})),
+            types.InlineKeyboardButton(
+                "🗑", callback_data="cx:" + _token({"key": cine._key(e)})),
+        )
     bot.send_message(chat, "\n".join(lines), reply_markup=kb)
 
 
@@ -198,7 +202,7 @@ def cmd_cine(m):
 
 
 @bot.callback_query_handler(
-    func=lambda c: c.data.split(":")[0] in ("cn", "cf", "cfd", "cc", "ccd", "ct", "cx"))
+    func=lambda c: c.data.split(":")[0] in ("cn", "cf", "cfd", "cc", "ccd", "ct", "cx", "ce"))
 def on_cine_cb(c):
     chat = c.message.chat.id
     if not allowed(chat):
@@ -221,6 +225,27 @@ def on_cine_cb(c):
         return _render_cine(chat)
 
     mid = c.message.message_id
+    if kind == "ce":                                    # edit an existing entry
+        entry = next((e for e in (cine.load().get("movies") or [])
+                      if cine._key(e) == draft["key"]), None)
+        if entry is None:
+            return bot.answer_callback_query(c.id, "That entry is gone — run /cine again")
+        # Keeping slug and query identical is what makes the save update this
+        # entry in place rather than appending a second one.
+        fresh = _token({
+            "slug": entry.get("slug"),
+            "title": entry.get("title") or entry["query"],
+            "query": entry["query"],
+            "experiences": list(entry.get("experiences") or []),
+            "cinemas": list(entry.get("cinemas") or []),
+            "minHour": entry.get("minHour"),
+        })
+        bot.answer_callback_query(c.id)
+        # The list message is not the wizard's; give the wizard its own to edit.
+        sent = bot.send_message(
+            chat, f"✏️ Editing <b>{html.escape(entry.get('title') or entry['query'])}</b>…")
+        return _format_step(chat, sent.message_id, fresh)
+
     if kind == "cn":                                    # movie picked → formats
         bot.answer_callback_query(c.id)
         return _format_step(chat, mid, key)

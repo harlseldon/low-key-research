@@ -24,6 +24,7 @@ from pathlib import Path
 
 from curl_cffi import requests
 
+import cineteca
 import cinepolis
 
 # Cinépolis prefixes re-releases and film-cycle bookings with tags that are not
@@ -95,6 +96,8 @@ def all_cinemas(cfg: dict, extras_path: Path, log) -> list[str]:
     `cinemaChoices` is deliberately *not* included: it is only the menu /cine
     offers. Pulling it in would resolve films playing solely at a cinema nothing
     actually polls, costing a billboard call each that returns nothing.
+
+    The list mixes both chains; `split_chains` separates them again.
     """
     found = list(cfg.get("defaults", {}).get("cinemas") or [])
     for rule in cfg.get("rules") or []:
@@ -178,47 +181,99 @@ def merge_prefs(cfg: dict, movie: dict, billed_movie: dict) -> dict:
     return prefs
 
 
+def split_chains(venues: list[str]) -> tuple[list[str], list[str]]:
+    """A mixed venue list → (cinepolis ids, cineteca ids)."""
+    cineteca_ids = [v for v in venues if cineteca.owns(v)]
+    cinepolis_ids = [v for v in venues if not cineteca.owns(v)]
+    return cinepolis_ids, cineteca_ids
+
+
+def key_of(chain: str, movie_id: str) -> str:
+    """One film can be booked by both chains under different ids, and the two
+    are polled separately, so everything downstream is keyed by the pair."""
+    return f"{chain}:{movie_id}"
+
+
 def resolve(cfg: dict, extras_path: Path, log) -> list[dict]:
-    """Every movie to poll this run, as [{slug, title, source, prefs}]."""
+    """Every movie to poll this run, as [{key, chain, slug, title, source, prefs}].
+
+    Each source is matched against each chain's cartelera separately, so one
+    Letterboxd film playing at both a Cinépolis and a Cineteca screen produces
+    two entries that share preferences but are polled, reported and remembered
+    on their own.
+    """
     every_cinema = all_cinemas(cfg, extras_path, log)
-    billed = cinepolis.cartelera(cfg["countryId"], every_cinema)
-    log(f"cartelera: {len(billed)} movie(s) booked at {len(every_cinema)} cinema(s)")
-    by_slug = {m["id"]: m for m in billed}
+    cinepolis_venues, cineteca_venues = split_chains(every_cinema)
     threshold = cfg.get("matchThreshold", 0.87)
+
+    pools: dict[str, list[dict]] = {}
+
+    if cinepolis_venues:
+        pools[cinepolis.CHAIN] = cinepolis.cartelera(cfg["countryId"], cinepolis_venues)
+        log(f"cartelera: {len(pools[cinepolis.CHAIN])} movie(s) booked at "
+            f"{len(cinepolis_venues)} cinema(s)")
+
+    if cineteca_venues:
+        titles_path = extras_path.parent / "cineteca-titles.json"
+        pools[cineteca.CHAIN] = cineteca.cartelera(titles_path, log=log)
+        log(f"cineteca: {len(pools[cineteca.CHAIN])} film(s) booked at "
+            f"{len(cineteca_venues)} sede(s)")
+
+    billed = [m for pool in pools.values() for m in pool]
+    by_key = {key_of(m["chain"], m["id"]): m for m in billed}
 
     watched: dict[str, dict] = {}
 
-    def add(slug: str, title: str, source: str, prefs: dict | None = None) -> None:
-        # First source to claim a slug names it; manual pins are added first.
-        if slug not in watched:
-            watched[slug] = {"slug": slug, "title": title, "source": source, "prefs": prefs or {}}
+    def add(chain: str, slug: str, title: str, source: str, prefs: dict | None = None) -> None:
+        key = key_of(chain, slug)
+        # First source to claim a target names it; manual pins are added first.
+        if key not in watched:
+            watched[key] = {"key": key, "chain": chain, "slug": slug,
+                            "title": title, "source": source, "prefs": prefs or {}}
         elif prefs:
-            # A /cine entry's preferences still apply to a slug Letterboxd or a
-            # pin already claimed — otherwise choosing IMAX would silently do
+            # A /cine entry's preferences still apply to a target Letterboxd or
+            # a pin already claimed — otherwise choosing IMAX would silently do
             # nothing for a film that is also on the watchlist.
-            watched[slug]["prefs"] = {**prefs, **watched[slug]["prefs"]}
+            watched[key]["prefs"] = {**prefs, **watched[key]["prefs"]}
+
+    def add_everywhere(title: str, year: int | None, source: str,
+                       prefs: dict | None = None, skip: str | None = None) -> None:
+        """Claim the best match in every chain's cartelera, not just the best
+        one overall — otherwise whichever chain happened to score higher would
+        hide the same film playing at the other."""
+        for chain, pool in pools.items():
+            if chain == skip:
+                continue
+            hit = best_match(title, year, pool, threshold)
+            if hit:
+                add(chain, hit[0]["id"], hit[0].get("name") or title, source, prefs)
 
     for slug in cfg.get("movies") or []:
-        add(slug, (by_slug.get(slug) or {}).get("name") or slug, "pinned")
+        name = (by_key.get(key_of(cinepolis.CHAIN, slug)) or {}).get("name") or slug
+        add(cinepolis.CHAIN, slug, name, "pinned")
+        # A pin names a Cinépolis slug, so reach its Cineteca booking by title.
+        add_everywhere(name, None, "pinned", skip=cinepolis.CHAIN)
 
     for entry in load_extras(extras_path, log):
         prefs = {f: entry[f] for f in PREF_FIELDS if entry.get(f) is not None}
+        title = entry.get("title") or entry["query"]
         if entry.get("slug"):
-            add(entry["slug"], entry.get("title") or entry["slug"], "telegram", prefs)
+            add(cinepolis.CHAIN, entry["slug"], title, "telegram", prefs)
+            # The stored slug is Cinépolis', so the other chain still needs a
+            # title match to be reached.
+            add_everywhere(title, None, "telegram", prefs, skip=cinepolis.CHAIN)
             continue
-        hit = best_match(entry["query"], None, billed, threshold)
-        if hit:
-            add(hit[0]["id"], hit[0].get("name") or hit[0]["id"], "telegram", prefs)
+        add_everywhere(entry["query"], None, "telegram", prefs)
 
     matched = 0
     for film in fetch_letterboxd(cfg, log):
-        hit = best_match(film["title"], film["year"], billed, threshold)
-        if hit:
+        before = len(watched)
+        add_everywhere(film["title"], film["year"], "letterboxd")
+        if len(watched) > before:
             matched += 1
-            add(hit[0]["id"], hit[0].get("name") or film["title"], "letterboxd")
-    log(f"letterboxd: {matched} watchlist film(s) are in the cartelera")
+    log(f"letterboxd: {matched} watchlist film(s) are in a cartelera")
 
-    for slug, movie in watched.items():
-        movie["prefs"] = merge_prefs(cfg, movie, by_slug.get(slug) or {})
+    for key, movie in watched.items():
+        movie["prefs"] = merge_prefs(cfg, movie, by_key.get(key) or {})
 
-    return sorted(watched.values(), key=lambda m: m["slug"])
+    return sorted(watched.values(), key=lambda m: (m["chain"], m["slug"]))

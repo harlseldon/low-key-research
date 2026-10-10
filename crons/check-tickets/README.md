@@ -1,7 +1,11 @@
 # check-tickets
 
-Polls Cinépolis for **new showtimes of the movies you want to see** at chosen
-cinemas and pushes them to Telegram.
+Polls **Cinépolis** and the **Cineteca Nacional** for new showtimes of the
+movies you want to see, at the cinemas you choose, and pushes them to Telegram.
+
+Both chains are watched by the same watchlist and the same preferences, but they
+are polled, deduplicated and reported separately — alerts are grouped under a
+🎟 Cinépolis and a 🎞 Cineteca Nacional heading.
 
 What to watch comes from three places, merged every run:
 
@@ -18,7 +22,7 @@ Every movie carries its own preferences — which formats, which cinemas, how la
 |---|---|
 | 1. the entry | what `/cine` wrote for that exact film |
 | 2. a `rule` | config patterns: *any* "dune" that appears → IMAX only |
-| 3. `defaults` | everything else → any format, at Perisur |
+| 3. `defaults` | everything else → any format, at Perisur and the three Cinetecas |
 
 Layer 2 exists because a film arriving from **Letterboxd has no entry of its
 own** to carry preferences. `"dune" → IMAX` is the only way to say "whenever this
@@ -26,6 +30,8 @@ turns up, I only care about IMAX".
 
 Only **newly appeared** showtimes are reported. Every showtime already seen is
 recorded in `state/seen.json` by its `sessionId`, so a normal run is silent.
+Cineteca session ids are stored with a `cn-` prefix so the two chains' id spaces
+cannot collide there.
 
 ## How it works
 
@@ -63,6 +69,53 @@ same public listings the website shows.
 **Cloudflare note:** the gateway blocks plain `curl`/`requests` on TLS
 fingerprint (HTTP 403). Requests go through `curl_cffi` with Chrome
 impersonation, which is why that is the script's one dependency.
+
+## The second chain: Cineteca Nacional
+
+Cineteca has three sedes, offered in `/cine` exactly like the Cinépolis cinemas:
+
+| Venue id | Sede | `sede` code |
+|---|---|---|
+| `cineteca-mexico` | Cineteca México (Xoco) | `003` |
+| `cineteca-artes` | Cineteca de las Artes | `002` |
+| `cineteca-chapultepec` | Cineteca Chapultepec | `001` |
+
+`cineteca.py` talks to `ProyectoAlt/obtener_cartelera.php`, the plain JSON
+endpoint the cartelera page's own jQuery calls. It takes `fecha` and `sede`, and
+answers roughly a week ahead; past that every date is empty.
+
+The whole window is fetched **once per run** and every watched film reads its
+showtimes out of it — so Cineteca costs a fixed handful of calls no matter how
+many films are followed, where Cinépolis needs one billboard call per film.
+
+Three differences from Cinépolis are inherent, not missing work:
+
+- **No experiences.** IMAX and 4DX are a Cinépolis vocabulary. Asking for one
+  therefore excludes Cineteca, which is the right answer rather than a bug.
+- **No screen or language**, so those are left off the alert lines.
+- **No date on a showtime.** The endpoint answers one `fecha` at a time, so the
+  date comes from the query and is pinned back onto each showtime.
+
+### Why the original titles are scraped
+
+The cartelera JSON carries only the Spanish `titulo`, which a Letterboxd
+watchlist will almost never match. The detail page shows
+`Título (ORIGINAL TITLE, País, Año)`, so that one line is scraped per film and
+cached in `state/cineteca-titles.json` — a film's original title never changes,
+so each id is fetched exactly once. The year it yields also feeds `best_match`'s
+remake guard.
+
+### One film, two targets
+
+A film booked by both chains resolves to **two targets** (`cinepolis:la-odisea`
+and `cineteca:HO00010075`), matched independently against each chain's cartelera.
+They share the film's preferences but are polled and remembered separately —
+which is why a film can appear under both headings in one alert.
+
+Preferences carry **one mixed list of cinemas**. Each target is polled only at
+the venues of its own chain, so a `/cine` entry that chose Perisur alone has no
+Cineteca venue and its Cineteca target is skipped with a line in the log. Use
+`/cine` → ✏️ to add a sede to an existing entry.
 
 ## Deploy on the Arch VPS
 
@@ -244,6 +297,8 @@ Everything lives in `config.json`:
 - `letterboxd` — see below. Set `enabled: false` to watch only pins and `/cine`.
 - `list` — `watchlist`, or `list/<list-slug>` for a named Letterboxd list.
 - `extrasFile` — where `/cine` writes. Relative to this directory.
+- `cinemaChoices` mixes both chains; a venue's chain is read from its id,
+  so Cineteca ids must keep the `cineteca-` prefix.
   These notifications are *sent* by the token in `.env`, which is a different bot
   from the one that *listens*, so the footer says where commands go. Set it to
   `null` if you ever put both on one bot.
@@ -325,7 +380,10 @@ you need one of them.
 
 `/cine <title>` walks a short wizard — film, formats, cinemas, earliest time —
 and appends the result to `state/cine-watchlist.json`, which this script reads
-every run. Entries with no `slug` are matched by title against the cartelera on
+every run. `/cine` with no argument lists what is tracked, with an ✏️ button that
+reopens the wizard on that entry and a 🗑 that drops it. An edit keeps the film's
+`slug` and `query`, which is what makes it rewrite the entry in place instead of
+appending a second one; `addedAt` survives. Entries with no `slug` are matched by title against the cartelera on
 every run, so a film that has not opened yet waits there until it does.
 
 The wizard lives in `talleyrand_bot.py`, a long-lived process kept up by
@@ -375,12 +433,14 @@ check_tickets.py           cron entrypoint: filtering, state, Telegram (uv PEP 7
 talleyrand_bot.py          long-lived Telegram listener: the /cine wizard
 cine.py                    the watchlist file /cine writes and the cron reads
 cinepolis.py               the four Cinépolis GraphQL endpoints (both halves use it)
+cineteca.py                Cineteca Nacional: cartelera JSON + original-title scrape
 watchlist.py               pins + Letterboxd + /cine → resolved slugs
 config.json                what to watch
 run.sh                     cron entrypoint: PATH + .env + logging
 .env                       Telegram secrets (gitignored)
 state/seen.json            sessionIds already reported (gitignored, auto-pruned)
 state/cine-watchlist.json  written by /cine (gitignored)
+state/cineteca-titles.json original titles by film_id, fetched once (gitignored)
 logs/                      cron output (gitignored, rotated at 1 MB)
 ```
 

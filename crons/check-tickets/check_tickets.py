@@ -27,6 +27,7 @@ from pathlib import Path
 
 from curl_cffi import requests
 
+import cineteca
 import cinepolis
 import watchlist
 
@@ -72,6 +73,18 @@ def describe(prefs: dict) -> str:
     return f"{exps}{hour}"
 
 
+def _venues_for(movie: dict, prefs: dict) -> tuple[list[str], list[str]]:
+    """Split a movie's chosen cinemas into (this target's chain, the other's).
+
+    Preferences carry one mixed list of venues; each target may only be polled
+    at the venues belonging to its own chain.
+    """
+    cinepolis_ids, cineteca_ids = watchlist.split_chains(prefs.get("cinemas") or [])
+    if movie["chain"] == cineteca.CHAIN:
+        return cineteca_ids, cinepolis_ids
+    return cinepolis_ids, cineteca_ids
+
+
 def load_state() -> dict:
     if not STATE_PATH.exists():
         return {"seen": {}}
@@ -107,9 +120,23 @@ MONTHS_ES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct
 
 SOURCE_ICON = {"pinned": "📌", "letterboxd": "🟠", "telegram": "💬"}
 
+# Alerts are grouped under these, so Cineteca's repertory programming never
+# gets buried among a blockbuster's forty Cinépolis showtimes.
+CHAIN_HEADING = {
+    cinepolis.CHAIN: "🎟 <b>Cinépolis</b>",
+    cineteca.CHAIN: "🎞 <b>Cineteca Nacional</b>",
+}
+CHAIN_ORDER = [cinepolis.CHAIN, cineteca.CHAIN]
+
 
 def short_cinema(cinema_id: str) -> str:
-    """`cinepolis-forum-buenavista-cdmx` → `forum-buenavista`, for compact logs."""
+    """`cinepolis-forum-buenavista-cdmx` → `forum-buenavista`, for compact logs.
+
+    Cineteca ids keep their prefix: `cineteca-xoco` and a Cinépolis cinema in
+    the same list would otherwise be indistinguishable.
+    """
+    if cineteca.owns(cinema_id):
+        return cinema_id
     return cinema_id.replace("cinepolis-", "").removesuffix("-cdmx")
 
 
@@ -124,42 +151,57 @@ MAX_SHOWS_PER_MOVIE = 12
 
 
 def format_message(shows: list[dict], movies: dict[str, dict], names: dict[str, str], cfg: dict) -> str:
-    """Group by movie, then by cinema — several movies can now fire at once."""
+    """Group by chain, then by movie, then by cinema."""
     lines = [f"🎬 <b>{len(shows)} nueva(s) función(es)</b>"]
     country = cfg["countryId"].lower()
 
-    by_movie: dict[str, list[dict]] = {}
+    by_chain: dict[str, list[dict]] = {}
     for show in shows:
-        by_movie.setdefault(show["movieId"], []).append(show)
+        by_chain.setdefault(show.get("chain") or cinepolis.CHAIN, []).append(show)
 
-    for movie_id, movie_shows in sorted(by_movie.items(), key=lambda kv: movies[kv[0]]["title"]):
-        movie = movies[movie_id]
-        icon = SOURCE_ICON.get(movie["source"], "🎞")
-        exps = movie["prefs"].get("experiences") or []
-        tag = f" · <i>solo {html.escape('/'.join(exps))}</i>" if exps else ""
-        lines.append(f"\n{icon} <b>{html.escape(movie['title'])}</b>{tag}")
+    for chain in [c for c in CHAIN_ORDER if c in by_chain] + \
+                 [c for c in by_chain if c not in CHAIN_ORDER]:
+        chain_shows = by_chain[chain]
+        lines.append(f"\n{CHAIN_HEADING.get(chain, html.escape(chain))}")
 
-        # Soonest first, so the ones that survive the cap are the useful ones.
-        shown = sorted(movie_shows, key=lambda s: s["datetime"])
-        dropped = max(0, len(shown) - MAX_SHOWS_PER_MOVIE)
-        shown = shown[:MAX_SHOWS_PER_MOVIE]
+        by_movie: dict[str, list[dict]] = {}
+        for show in chain_shows:
+            by_movie.setdefault(show["movieKey"], []).append(show)
 
-        by_cinema: dict[str, list[dict]] = {}
-        for show in shown:
-            by_cinema.setdefault(show["cinemaId"], []).append(show)
+        for movie_key, movie_shows in sorted(by_movie.items(), key=lambda kv: movies[kv[0]]["title"]):
+            movie = movies[movie_key]
+            icon = SOURCE_ICON.get(movie["source"], "🎞")
+            exps = movie["prefs"].get("experiences") or []
+            tag = f" · <i>solo {html.escape('/'.join(exps))}</i>" if exps else ""
+            lines.append(f"\n{icon} <b>{html.escape(movie['title'])}</b>{tag}")
 
-        for cinema_id, group in sorted(by_cinema.items()):
-            lines.append(f"  📍 {html.escape(names.get(cinema_id, cinema_id))}")
-            for show in sorted(group, key=lambda s: s["datetime"]):
-                stamp = stamp_es(datetime.fromisoformat(show["datetime"]))
-                bits = [b for b in (show.get("experience"), show.get("format"), show.get("language")) if b]
-                lines.append(
-                    f"    • {html.escape(stamp)} — {html.escape(' / '.join(bits))} (sala {show.get('screen')})"
-                )
+            # Soonest first, so the ones that survive the cap are the useful ones.
+            shown = sorted(movie_shows, key=lambda s: s["datetime"])
+            dropped = max(0, len(shown) - MAX_SHOWS_PER_MOVIE)
+            shown = shown[:MAX_SHOWS_PER_MOVIE]
 
-        if dropped:
-            lines.append(f"  <i>… y {dropped} función(es) más</i>")
-        lines.append(f"  🔗 https://cinepolis.com/{country}/pelicula/{movie_id}")
+            by_cinema: dict[str, list[dict]] = {}
+            for show in shown:
+                by_cinema.setdefault(show["cinemaId"], []).append(show)
+
+            for cinema_id, group in sorted(by_cinema.items()):
+                lines.append(f"  📍 {html.escape(names.get(cinema_id, cinema_id))}")
+                for show in sorted(group, key=lambda s: s["datetime"]):
+                    stamp = stamp_es(datetime.fromisoformat(show["datetime"]))
+                    bits = [b for b in (show.get("experience"), show.get("format"),
+                                        show.get("language")) if b]
+                    detail = f" — {html.escape(' / '.join(bits))}" if bits else ""
+                    # Cineteca publishes no screen number.
+                    sala = f" (sala {show['screen']})" if show.get("screen") else ""
+                    lines.append(f"    • {html.escape(stamp)}{detail}{sala}")
+
+            if dropped:
+                lines.append(f"  <i>… y {dropped} función(es) más</i>")
+            if movie["chain"] == cineteca.CHAIN:
+                lines.append(f"  🔗 https://www.cinetecanacional.net/detallePelicula.php"
+                             f"?FilmId={movie['slug']}")
+            else:
+                lines.append(f"  🔗 https://cinepolis.com/{country}/pelicula/{movie['slug']}")
 
     text = "\n".join(lines)
     if len(text) > 4000:  # last-resort guard: many movies at once
@@ -261,13 +303,14 @@ def main() -> int:
 
     extras_path = HERE / cfg.get("extrasFile", "state/cine-watchlist.json")
     watched = watchlist.resolve(cfg, extras_path, log)
-    movies = {m["slug"]: m for m in watched}
+    movies = {m["key"]: m for m in watched}
 
     if args.resolve:
         for movie in watched:
             prefs = movie["prefs"]
-            where = ", ".join(short_cinema(c) for c in prefs["cinemas"])
-            print(f"{movie['source']:<11} {movie['slug']:<44} "
+            mine, _ = _venues_for(movie, prefs)
+            where = ", ".join(short_cinema(c) for c in mine)
+            print(f"{movie['source']:<11} {movie['chain']:<10} {movie['slug']:<30} "
                   f"{describe(prefs):<22} [{where}]  {movie['title']}")
         log(f"{len(watched)} movie(s) would be polled")
         return 0
@@ -275,7 +318,7 @@ def main() -> int:
     if not watched:
         log("nothing to watch — no pins, no watchlist matches, no /cine entries")
         return 0
-    log(f"watching {len(watched)} movie(s): {', '.join(m['slug'] for m in watched)}")
+    log(f"watching {len(watched)} target(s): {', '.join(m['key'] for m in watched)}")
 
     state = load_state()
     first_run = not state["seen"]
@@ -283,28 +326,37 @@ def main() -> int:
     wanted: list[dict] = []
     for movie in watched:
         prefs = movie["prefs"]
-        if not prefs["cinemas"]:
-            log(f"  {movie['slug']}: no cinemas configured, skipped")
+        venues, _ = _venues_for(movie, prefs)
+        if not venues:
+            # Normal rather than exceptional: a film matched at both chains
+            # while only one of them has a cinema selected.
+            log(f"  {movie['key']}: no {movie['chain']} cinema selected, skipped")
             continue
         try:
-            shows = cinepolis.showtimes(
-                cfg["countryId"], movie["slug"], prefs["cinemas"], cfg["timezone"]
-            )
+            if movie["chain"] == cineteca.CHAIN:
+                shows = cineteca.showtimes(movie["slug"], venues, log=log)
+            else:
+                shows = cinepolis.showtimes(
+                    cfg["countryId"], movie["slug"], venues, cfg["timezone"]
+                )
         except Exception as exc:
             # One bad slug must not cost us the other movies' showtimes.
-            log(f"warning: {movie['slug']}: {exc}")
+            log(f"warning: {movie['key']}: {exc}")
             continue
         hits = [s for s in shows if matches(s, prefs)]
-        log(f"  {movie['slug']}: {len(hits)}/{len(shows)} showtime(s) match ({describe(prefs)})")
+        for hit in hits:
+            hit["movieKey"] = movie["key"]
+        log(f"  {movie['key']}: {len(hits)}/{len(shows)} showtime(s) match ({describe(prefs)})")
         wanted.extend(hits)
 
     new = [s for s in wanted if s["sessionId"] not in state["seen"]]
 
     if args.dry_run:
-        for show in sorted(wanted, key=lambda s: (s["movieId"], s["datetime"])):
+        for show in sorted(wanted, key=lambda s: (s["movieKey"], s["datetime"])):
             flag = "NEW " if show["sessionId"] not in state["seen"] else "    "
-            print(f"{flag}{show['movieId']:<34} {show['cinemaId']:<34} {show['datetime']} "
-                  f"sala {show['screen']:>3} {show.get('experience')}/{show.get('format')} [{show['sessionId']}]")
+            print(f"{flag}{show['movieKey']:<44} {show['cinemaId']:<28} {show['datetime']} "
+                  f"sala {str(show.get('screen') or '-'):>3} "
+                  f"{show.get('experience')}/{show.get('format')} [{show['sessionId']}]")
         log(f"dry run: {len(new)} of {len(wanted)} would be reported as new")
         return 0
 
@@ -315,11 +367,14 @@ def main() -> int:
     elif silent:
         log(f"seeded {len(new)} showtime(s) without notifying")
     else:
+        venue_ids = sorted({s["cinemaId"] for s in new})
+        cp_ids, _ = watchlist.split_chains(venue_ids)
+        names = cineteca.names()  # static, no call needed
         try:
-            names = cinepolis.cinema_names(cfg["countryId"], sorted({s["cinemaId"] for s in new}))
+            if cp_ids:
+                names.update(cinepolis.cinema_names(cfg["countryId"], cp_ids))
         except Exception as exc:  # names are cosmetic, never fail the run over them
             log(f"warning: cinema name lookup failed ({exc})")
-            names = {}
         notify_telegram(format_message(new, movies, names, cfg))
         log(f"notified {len(new)} new showtime(s)")
 

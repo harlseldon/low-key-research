@@ -18,6 +18,8 @@ from curl_cffi import requests
 API_KEY = "lQM6Mkvri1iHksKKCfpAiwGXq0YUZA7Nn6XAXRPr4i13LwXo"
 IMPERSONATE = "chrome"
 
+CHAIN = "cinepolis"
+
 # Showtimes for one movie across many cinemas. Only v1 answers this one.
 BILLBOARD_URL = "https://api-g.cinepolis.com/v1/billboards/graphql"
 # The whole cartelera. v1's `movies` resolver is broken (500s on any selection),
@@ -131,7 +133,7 @@ def cartelera(country_id: str, cinemas: list[str], limit: int = 300) -> list[dic
             {"countryId": country_id, "cinemas": ",".join(cinemas), "limit": limit, "after": after},
         )
         movies = data.get("movies") or {}
-        out.extend(edge["node"] for edge in movies.get("edges") or [])
+        out.extend({**edge["node"], "chain": CHAIN} for edge in movies.get("edges") or [])
         page = movies.get("pageInfo") or {}
         if not page.get("hasNextPage"):
             return out
@@ -169,6 +171,7 @@ def showtimes(country_id: str, movie_id: str, cinemas: list[str], timezone: str)
                             "format": (show.get("format") or {}).get("name"),
                             "experience": (show.get("experience") or {}).get("name"),
                             "language": lang.get("displayLanguage") or lang.get("language"),
+                            "chain": CHAIN,
                         }
                     )
     return out

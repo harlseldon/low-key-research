@@ -6,7 +6,11 @@
     { "id": "cinepolis-perisur-cdmx",          "name": "Perisur" },
     { "id": "cinepolis-universidad-cdmx",      "name": "Universidad" },
     { "id": "cinepolis-satelite-cdmx",         "name": "Satélite" },
-    { "id": "cinepolis-forum-buenavista-cdmx", "name": "Fórum Buenavista" }
+    { "id": "cinepolis-forum-buenavista-cdmx", "name": "Fórum Buenavista" },
+
+    { "id": "cineteca-mexico",      "name": "Cineteca México" },
+    { "id": "cineteca-artes",       "name": "Cineteca de las Artes" },
+    { "id": "cineteca-chapultepec", "name": "Cineteca Chapultepec" }
   ],
 
   "letterboxd": {
@@ -24,7 +28,10 @@
 
   "defaults": {
     "experiences": [],
-    "cinemas": ["cinepolis-perisur-cdmx"],
+    "cinemas": [
+      "cinepolis-perisur-cdmx",
+      "cineteca-mexico", "cineteca-artes", "cineteca-chapultepec"
+    ],
     "minHour": null,
     "weekdays": null
   },
