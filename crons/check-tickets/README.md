@@ -378,9 +378,23 @@ you need one of them.
 
 ### Adding movies from Telegram
 
-`/cine <title>` walks a short wizard — film, formats, cinemas, earliest time —
-and appends the result to `state/cine-watchlist.json`, which this script reads
-every run. `/cine` with no argument lists what is tracked, with an ✏️ button that
+`/cine <title>` walks a short wizard and appends the result to
+`state/cine-watchlist.json`, which this script reads every run:
+
+| Step | Asks | Notes |
+|---|---|---|
+| 1 | which film | Cinépolis search, plus "track it until it opens" |
+| 2 | which chains | Cinépolis, Cineteca, or both |
+| 3 | which formats | **skipped unless Cinépolis was chosen** — formats are its vocabulary |
+| 4 | which sedes | one screen per chosen chain, in turn |
+| 5 | earliest showtime | |
+
+Step 4 only offers the sedes of the chain it is asking about, and for Cinépolis
+only those that can screen the formats picked in step 3.
+
+Picking a chain but no sede inside it means **all of that chain's sedes** — the
+chain was chosen deliberately a step earlier. Picking no chain at all is what
+falls back to `defaults.cinemas`. `/cine` with no argument lists what is tracked, with an ✏️ button that
 reopens the wizard on that entry and a 🗑 that drops it. An edit keeps the film's
 `slug` and `query`, which is what makes it rewrite the entry in place instead of
 appending a second one; `addedAt` survives. Entries with no `slug` are matched by title against the cartelera on

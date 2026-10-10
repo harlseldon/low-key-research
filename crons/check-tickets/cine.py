@@ -95,6 +95,26 @@ def chain_of(venue_id: str) -> str:
     return cineteca.CHAIN if cineteca.owns(venue_id) else cinepolis.CHAIN
 
 
+# The order the wizard asks about them in, with the labels it shows.
+CHAINS = [
+    (cinepolis.CHAIN, "🎟 Cinépolis"),
+    (cineteca.CHAIN, "🎞 Cineteca Nacional"),
+]
+CHAIN_LABEL = dict(CHAINS)
+
+
+def cinemas_in(chain: str, experiences: list[str]) -> list[dict]:
+    """The venues of one chain that could screen `experiences`.
+
+    Formats are a Cinépolis concept, so they only narrow that chain; Cineteca's
+    sedes are offered whole, which is why a Cineteca-only request never gets
+    asked about formats at all.
+    """
+    if chain == cineteca.CHAIN:
+        return [c for c in cinema_choices() if cineteca.owns(c["id"])]
+    return [c for c in cinemas_for(experiences) if not cineteca.owns(c["id"])]
+
+
 def search(term: str) -> list[dict]:
     """Title → [{id, name}]. Only finds films Cinépolis has already booked."""
     return cinepolis.search(country(), term)

@@ -84,7 +84,27 @@ def cmd_start(m):
         "list is for anything extra.</i>")
 
 
-# --- step 2: formats ---------------------------------------------------------
+# The wizard walks: film → chains → formats → sedes of each chain → time.
+# Every step edits the same message, so the whole thing is one card.
+
+# --- step 2: which chains ----------------------------------------------------
+def _chain_step(chat, message_id, key):
+    d = _drafts[key]
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(*[types.InlineKeyboardButton(f"{_tick(name in d['chains'])} {label}",
+                                        callback_data=f"cg:{key}:{i}")
+             for i, (name, label) in enumerate(cine.CHAINS)])
+    kb.add(types.InlineKeyboardButton(
+        "▶️ Default cinemas" if not d["chains"] else "▶️ Next",
+        callback_data=f"cgd:{key}"))
+    bot.edit_message_text(
+        f"🍿 <b>{html.escape(d['title'])}</b>\n\nWhere should I watch for it? "
+        f"Pick one or both — I'll ask which sedes next.\n"
+        f"<i>Or continue for the default cinemas.</i>",
+        chat, message_id, reply_markup=kb)
+
+
+# --- step 3: formats (Cinépolis only) ----------------------------------------
 def _format_step(chat, message_id, key):
     d = _drafts[key]
     kb = types.InlineKeyboardMarkup(row_width=3)
@@ -92,45 +112,69 @@ def _format_step(chat, message_id, key):
                                         callback_data=f"cf:{key}:{i}")
              for i, e in enumerate(cine.EXPERIENCES)])
     kb.add(types.InlineKeyboardButton(
-        "▶️ Any format" if not d["experiences"] else "▶️ Next: cinemas",
+        "▶️ Any format" if not d["experiences"] else "▶️ Next: sedes",
         callback_data=f"cfd:{key}"))
     bot.edit_message_text(
-        f"🍿 <b>{html.escape(d['title'])}</b>\n\nWhich format(s)? Pick any number, "
-        f"or just continue for <i>any format</i>.",
+        f"🍿 <b>{html.escape(d['title'])}</b> · {html.escape(cine.CHAIN_LABEL['cinepolis'])}"
+        f"\n\nWhich format(s)? Pick any number, or just continue for "
+        f"<i>any format</i>.",
         chat, message_id, reply_markup=kb)
 
 
-# --- step 3: cinemas ---------------------------------------------------------
+# --- step 4: the sedes of each chosen chain, one screen at a time ------------
+def _begin_cinemas(chat, message_id, key):
+    """Queue up the chains to ask sedes for, then show the first."""
+    d = _drafts[key]
+    d["_queue"] = list(d["chains"])
+    d["_at"] = 0
+    if not d["_queue"]:
+        return _hour_step(chat, message_id, key)
+    return _cinema_step(chat, message_id, key)
+
+
 def _cinema_step(chat, message_id, key):
     d = _drafts[key]
-    options = cine.cinemas_for(d["experiences"])
+    chain = d["_queue"][d["_at"]]
+    label = cine.CHAIN_LABEL[chain]
+    options = cine.cinemas_in(chain, d["experiences"])
+
     if not options:
-        # Nothing on the shortlist screens that format — say so instead of
-        # offering cinemas that cannot show it.
+        # Only reachable for Cinépolis, where a format can rule every cinema
+        # out. Say so rather than offering sedes that cannot screen it.
         fmt = "/".join(d["experiences"])
         kb = types.InlineKeyboardMarkup()
-        kb.add(types.InlineKeyboardButton("◀️ Pick another format", callback_data=f"cn:{key}"))
+        kb.add(types.InlineKeyboardButton("◀️ Pick another format",
+                                          callback_data=f"cfb:{key}"))
         return bot.edit_message_text(
             f"🍿 <b>{html.escape(d['title'])}</b>\n\n"
-            f"No cinema on your shortlist screens <b>{html.escape(fmt)}</b>.\n"
+            f"No {html.escape(label)} sede screens <b>{html.escape(fmt)}</b>.\n"
             f"<i>Add one to cinemaChoices in config.json, or pick another format.</i>",
             chat, message_id, reply_markup=kb)
+
     d["_cinemas"] = [c["id"] for c in options]
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(*[types.InlineKeyboardButton(f"{_tick(c['id'] in d['cinemas'])} {c['name']}",
                                         callback_data=f"cc:{key}:{i}")
              for i, c in enumerate(options)])
+    more = d["_at"] + 1 < len(d["_queue"])
+    picked_here = [c for c in d["cinemas"] if cine.chain_of(c) == chain]
+    # Picking none means all of this chain's sedes, not none of them — the
+    # chain was chosen deliberately on the step before.
+    nxt = "▶️ Next chain" if more else "▶️ Next: earliest time"
     kb.add(types.InlineKeyboardButton(
-        "▶️ Default cinemas" if not d["cinemas"] else "▶️ Next: earliest time",
+        nxt if picked_here else f"▶️ All sedes · {nxt[2:].strip()}",
         callback_data=f"ccd:{key}"))
-    fmt = "/".join(d["experiences"]) or "any format"
-    note = "" if len(options) == len(cine.cinema_choices()) else "\n<i>Only cinemas that screen it.</i>"
+
+    step = f" ({d['_at'] + 1}/{len(d['_queue'])})" if len(d["_queue"]) > 1 else ""
+    narrowed = ("\n<i>Only sedes that screen it.</i>"
+                if chain == "cinepolis" and d["experiences"] else "")
     bot.edit_message_text(
-        f"🍿 <b>{html.escape(d['title'])}</b> · {html.escape(fmt)}\n\nWhich cinemas?{note}",
+        f"🍿 <b>{html.escape(d['title'])}</b>\n\n"
+        f"Which {html.escape(label)} sede{step}?{narrowed}",
         chat, message_id, reply_markup=kb)
 
 
-# --- step 4: earliest time ---------------------------------------------------
+# --- step 5: earliest time ---------------------------------------------------
 def _hour_step(chat, message_id, key):
     d = _drafts[key]
     kb = types.InlineKeyboardMarkup(row_width=3)
@@ -176,13 +220,13 @@ def _offer(m, term):
     for r in results:
         kb.add(types.InlineKeyboardButton(r["name"][:60], callback_data="cn:" + _token(
             {"slug": r["id"], "title": r["name"], "query": term,
-             "experiences": [], "cinemas": [], "minHour": None})))
+             "chains": [], "experiences": [], "cinemas": [], "minHour": None})))
     # Cinépolis only knows films it has already booked, so an unreleased title
     # finds nothing. Keeping the raw query lets the cron pick it up on release.
     kb.add(types.InlineKeyboardButton(
         f"⏳ Track “{term}” until it opens"[:60], callback_data="cn:" + _token(
             {"slug": None, "title": term, "query": term,
-             "experiences": [], "cinemas": [], "minHour": None})))
+             "chains": [], "experiences": [], "cinemas": [], "minHour": None})))
 
     head = ("Pick the one to track:" if results else
             f"Nothing in the cartelera matches <b>{html.escape(term)}</b> yet — "
@@ -202,7 +246,8 @@ def cmd_cine(m):
 
 
 @bot.callback_query_handler(
-    func=lambda c: c.data.split(":")[0] in ("cn", "cf", "cfd", "cc", "ccd", "ct", "cx", "ce"))
+    func=lambda c: c.data.split(":")[0] in (
+        "cn", "cg", "cgd", "cf", "cfd", "cfb", "cc", "ccd", "ct", "cx", "ce"))
 def on_cine_cb(c):
     chat = c.message.chat.id
     if not allowed(chat):
@@ -232,21 +277,48 @@ def on_cine_cb(c):
             return bot.answer_callback_query(c.id, "That entry is gone — run /cine again")
         # Keeping slug and query identical is what makes the save update this
         # entry in place rather than appending a second one.
+        chosen = list(entry.get("cinemas") or [])
         fresh = _token({
             "slug": entry.get("slug"),
             "title": entry.get("title") or entry["query"],
             "query": entry["query"],
+            # Which chains it already covers, so the first step opens ticked.
+            "chains": [name for name, _ in cine.CHAINS
+                       if any(cine.chain_of(c) == name for c in chosen)],
             "experiences": list(entry.get("experiences") or []),
-            "cinemas": list(entry.get("cinemas") or []),
+            "cinemas": chosen,
             "minHour": entry.get("minHour"),
         })
         bot.answer_callback_query(c.id)
         # The list message is not the wizard's; give the wizard its own to edit.
         sent = bot.send_message(
             chat, f"✏️ Editing <b>{html.escape(entry.get('title') or entry['query'])}</b>…")
-        return _format_step(chat, sent.message_id, fresh)
+        return _chain_step(chat, sent.message_id, fresh)
 
-    if kind == "cn":                                    # movie picked → formats
+    if kind == "cn":                                    # movie picked → chains
+        bot.answer_callback_query(c.id)
+        return _chain_step(chat, mid, key)
+
+    if kind == "cg":                                    # toggle one chain
+        name = cine.CHAINS[int(arg)][0]
+        draft["chains"] = ([x for x in draft["chains"] if x != name]
+                           if name in draft["chains"] else draft["chains"] + [name])
+        # Dropping a chain drops the sedes already picked inside it.
+        draft["cinemas"] = [c for c in draft["cinemas"]
+                            if cine.chain_of(c) in draft["chains"]]
+        bot.answer_callback_query(c.id)
+        return _chain_step(chat, mid, key)
+
+    if kind == "cgd":
+        bot.answer_callback_query(c.id)
+        # Formats only mean anything to Cinépolis, so a Cineteca-only request
+        # is never asked about them.
+        if "cinepolis" in draft["chains"]:
+            return _format_step(chat, mid, key)
+        draft["experiences"] = []
+        return _begin_cinemas(chat, mid, key)
+
+    if kind == "cfb":                                   # back to formats
         bot.answer_callback_query(c.id)
         return _format_step(chat, mid, key)
 
@@ -255,15 +327,17 @@ def on_cine_cb(c):
         draft["experiences"] = ([e for e in draft["experiences"] if e != exp]
                                if exp in draft["experiences"]
                                else draft["experiences"] + [exp])
-        # Narrowing the format can drop a cinema that cannot screen it.
-        allowed_ids = {x["id"] for x in cine.cinemas_for(draft["experiences"])}
-        draft["cinemas"] = [x for x in draft["cinemas"] if x in allowed_ids]
+        # Narrowing the format can drop a Cinépolis cinema that cannot screen
+        # it; Cineteca sedes are unaffected, having no formats to fail.
+        allowed_ids = {x["id"] for x in cine.cinemas_in("cinepolis", draft["experiences"])}
+        draft["cinemas"] = [x for x in draft["cinemas"]
+                            if cine.chain_of(x) != "cinepolis" or x in allowed_ids]
         bot.answer_callback_query(c.id)
         return _format_step(chat, mid, key)
 
     if kind == "cfd":
         bot.answer_callback_query(c.id)
-        return _cinema_step(chat, mid, key)
+        return _begin_cinemas(chat, mid, key)
 
     if kind == "cc":                                    # toggle one cinema
         cid = draft["_cinemas"][int(arg)]
@@ -272,8 +346,16 @@ def on_cine_cb(c):
         bot.answer_callback_query(c.id)
         return _cinema_step(chat, mid, key)
 
-    if kind == "ccd":
+    if kind == "ccd":                                   # done with this chain
         bot.answer_callback_query(c.id)
+        chain = draft["_queue"][draft["_at"]]
+        if not any(cine.chain_of(x) == chain for x in draft["cinemas"]):
+            # Chose the chain but no sede inside it: take all of them, which is
+            # what selecting the chain asked for.
+            draft["cinemas"] += list(draft.get("_cinemas") or [])
+        draft["_at"] += 1
+        if draft["_at"] < len(draft["_queue"]):
+            return _cinema_step(chat, mid, key)
         return _hour_step(chat, mid, key)
 
     # kind == "ct": last step, save it
