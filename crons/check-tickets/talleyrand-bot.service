@@ -1,0 +1,18 @@
+[Unit]
+Description=Talleyrand — Telegram listener for the cinema watchlist
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/low-key-research/crons/check-tickets
+EnvironmentFile=%h/Projects/low-key-research/crons/check-tickets/.env
+ExecStart=/usr/bin/uv run --quiet %h/Projects/low-key-research/crons/check-tickets/talleyrand_bot.py
+Restart=always
+RestartSec=10
+# `uv` is the main process and relays SIGTERM's 143 as its own exit code,
+# so without this every ordinary stop is journalled as a failure.
+SuccessExitStatus=143
+
+[Install]
+WantedBy=default.target

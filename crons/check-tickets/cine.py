@@ -1,0 +1,184 @@
+"""The cinema watchlist `/cine` writes and the cron reads.
+
+Both halves now live in this project, so the file is plain local state rather
+than something shared across repos: `talleyrand_bot.py` writes it,
+`watchlist.load_extras` reads it on every cron run.
+
+Everything that talks to Cinépolis goes through `cinepolis.py` — this module
+only owns the file and the shape of the entries in it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+
+import cinepolis
+
+HERE = Path(__file__).resolve().parent
+CONFIG_PATH = HERE / "config.json"
+CINE_FILE = HERE / "state" / "cine-watchlist.json"
+
+# Cinépolis' real experience names, by how common they are nationwide. The
+# picker offers these; "any" is the empty list rather than an entry here.
+EXPERIENCES = ["IMAX", "4DX", "XE", "SP", "3D", "Tradicional"]
+
+# Offered as the third step. None means "any time".
+HOUR_CHOICES = [(None, "Any time"), (17, "From 17:00"), (19, "From 19:00")]
+
+_lock = threading.Lock()
+_cinema_cache: dict[str, list[str]] | None = None
+
+
+def config() -> dict:
+    try:
+        return json.loads(CONFIG_PATH.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def country() -> str:
+    return config().get("countryId") or "MX"
+
+
+def cinema_choices() -> list[dict]:
+    """The shortlist /cine offers, as [{id, name, experiences}].
+
+    Names come from config so the buttons work even offline; the experiences
+    each cinema actually has are looked up once and cached for the process,
+    since a cinema gains an IMAX screen roughly never.
+    """
+    global _cinema_cache
+    choices = [dict(c) for c in (config().get("cinemaChoices") or [])]
+    if not choices:
+        return []
+    if _cinema_cache is None:
+        try:
+            _cinema_cache = cinepolis.cinema_experiences(
+                country(), [c["id"] for c in choices])
+        except Exception:
+            # Unknown capabilities: offer every cinema rather than none.
+            _cinema_cache = {}
+    for choice in choices:
+        choice["experiences"] = _cinema_cache.get(choice["id"], [])
+    return choices
+
+
+def cinemas_for(experiences: list[str]) -> list[dict]:
+    """Shortlist entries that can actually screen one of `experiences`.
+
+    An empty result is meaningful — no cinema on the shortlist screens that
+    format — so it is returned as-is rather than falling back to everything.
+    The fallback applies only when the capability lookup itself failed, where
+    an extra button beats a missing one.
+    """
+    choices = cinema_choices()
+    if not experiences:
+        return choices
+    if not _cinema_cache:  # lookup failed; capabilities unknown
+        return choices
+    wanted = {e.upper() for e in experiences}
+    return [c for c in choices if wanted & {x.upper() for x in c["experiences"]}]
+
+
+def search(term: str) -> list[dict]:
+    """Title → [{id, name}]. Only finds films Cinépolis has already booked."""
+    return cinepolis.search(country(), term)
+
+
+def load() -> dict:
+    try:
+        data = json.loads(CINE_FILE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {"movies": []}
+    for entry in data.get("movies") or []:
+        # v1 carried a single imaxOnly flag; v2 carries a list of formats.
+        if "imaxOnly" in entry and entry.get("experiences") is None:
+            entry["experiences"] = ["IMAX"] if entry.pop("imaxOnly") else []
+        entry.pop("imaxOnly", None)
+    return data
+
+
+def _save(data: dict) -> None:
+    CINE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CINE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1))
+    tmp.replace(CINE_FILE)
+
+
+def _key(entry: dict) -> str:
+    return entry.get("slug") or ("?" + _norm(entry.get("query", "")))
+
+
+def _norm(text: str | None) -> str:
+    folded = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", " ", folded.lower()).strip()
+
+
+def add(query: str, slug: str | None = None, title: str | None = None,
+        experiences: list[str] | None = None, cinemas: list[str] | None = None,
+        min_hour: int | None = None, chat_id: int | None = None) -> tuple[dict, bool]:
+    """Add or update one tracked movie. Returns (entry, created).
+
+    `slug` is set when Cinépolis already knows the film. Without one the raw
+    query is kept and re-matched against the cartelera on every cron run, which
+    is how a film that has not been booked yet waits for its release.
+
+    The two list fields deliberately differ, because the questions differ:
+
+      * `experiences: []` means the answer *was* "any format" — an explicit
+        choice, which outranks a config rule that would have narrowed it.
+      * `cinemas: null` means no cinema was chosen, so the config default
+        applies. Writing `[]` there would read as "nowhere" and the movie
+        would never be polled.
+    """
+    entry = {
+        "query": query,
+        "slug": slug,
+        "title": title or query,
+        "experiences": list(experiences or []),
+        "cinemas": list(cinemas) if cinemas else None,
+        "minHour": min_hour,
+        "addedBy": chat_id,
+        "addedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    with _lock:
+        data = load()
+        movies = data.setdefault("movies", [])
+        for i, existing in enumerate(movies):
+            if _key(existing) == _key(entry):
+                # Re-running /cine on the same film rewrites its preferences.
+                entry["addedAt"] = existing.get("addedAt", entry["addedAt"])
+                movies[i] = entry
+                _save(data)
+                return entry, False
+        movies.append(entry)
+        _save(data)
+    return entry, True
+
+
+def describe(entry: dict) -> str:
+    """`IMAX · Perisur, Universidad · from 17:00` — what this entry tracks."""
+    names = {c["id"]: c["name"] for c in (config().get("cinemaChoices") or [])}
+    bits = ["/".join(entry.get("experiences") or []) or "any format"]
+    where = [names.get(c, c) for c in (entry.get("cinemas") or [])]
+    bits.append(", ".join(where) if where else "default cinemas")
+    if entry.get("minHour") is not None:
+        bits.append(f"from {entry['minHour']:02d}:00")
+    return " · ".join(bits)
+
+
+def remove(index: int | None) -> dict | None:
+    """Drop entry `index` (0-based). Returns the removed entry or None."""
+    with _lock:
+        data = load()
+        movies = data.get("movies") or []
+        if index is None or not 0 <= index < len(movies):
+            return None
+        gone = movies.pop(index)
+        _save(data)
+    return gone

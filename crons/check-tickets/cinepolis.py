@@ -80,7 +80,7 @@ query Movies($countryId: String!, $cinemas: String, $limit: Int, $after: String)
 CINEMAS_QUERY = """
 query Cinemas($country_id: String!, $cinemas: String!) {
   cinemasById(country_id: $country_id, cinemas: $cinemas) {
-    edges { node { id name cityId } }
+    edges { node { id name cityId experiences { name } } }
   }
 }
 """
@@ -191,3 +191,17 @@ def cinema_names(country_id: str, cinemas: list[str]) -> dict[str, str]:
     """Map cinema ids to display names; fall back to the id if lookup fails."""
     data = graphql(LOCATIONS_URL, CINEMAS_QUERY, {"country_id": country_id, "cinemas": ",".join(cinemas)})
     return {e["node"]["id"]: e["node"]["name"] for e in data["cinemasById"]["edges"]}
+
+
+def cinema_experiences(country_id: str, cinemas: list[str]) -> dict[str, list[str]]:
+    """Map cinema ids to the experiences they offer (IMAX, 4DX, ...).
+
+    Same call as cinema_names(); kept separate because the two callers want
+    different halves of the node and a cinema gaining an IMAX screen is rare
+    enough that each can cache on its own terms.
+    """
+    data = graphql(LOCATIONS_URL, CINEMAS_QUERY, {"country_id": country_id, "cinemas": ",".join(cinemas)})
+    return {
+        e["node"]["id"]: [x["name"] for x in (e["node"].get("experiences") or [])]
+        for e in data["cinemasById"]["edges"]
+    }

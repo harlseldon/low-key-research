@@ -9,7 +9,7 @@ What to watch comes from three places, merged every run:
 |---|---|
 | 📌 pinned | `movies` in `config.json` — slugs you always watch |
 | 🟠 letterboxd | your Letterboxd watchlist, read through the local bridge |
-| 💬 telegram | titles added with movie-bot's `/cine` command |
+| 💬 telegram | titles added with the `/cine` command (see below) |
 
 Every movie carries its own preferences — which formats, which cinemas, how late
 — resolved from three layers, most specific winning, field by field:
@@ -121,6 +121,27 @@ tail -f logs/check-tickets.log      # the script's own output
 journalctl -u cronie -f             # whether cron fired at all
 ```
 
+### 5. The `/cine` listener
+
+The cron only pushes. Answering `/cine` needs a process that stays up, so
+`talleyrand_bot.py` runs as a systemd **user** service:
+
+```bash
+cp talleyrand-bot.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now talleyrand-bot
+loginctl enable-linger "$USER"      # so it survives logout
+```
+
+It takes `TELEGRAM_BOT_TOKEN` from the same `.env` as the cron. `ALLOWED_CHAT_IDS`
+restricts who may add films; left unset it falls back to `TELEGRAM_CHAT_ID`, so
+the bot answers only its owner rather than anyone who finds it.
+
+```bash
+systemctl --user status talleyrand-bot
+journalctl --user -u talleyrand-bot -f
+```
+
 ### Updating
 
 ```bash
@@ -222,8 +243,7 @@ Everything lives in `config.json`:
   `cinepolis.com/mx/pelicula/la-odisea` → `la-odisea`. Always watched.
 - `letterboxd` — see below. Set `enabled: false` to watch only pins and `/cine`.
 - `list` — `watchlist`, or `list/<list-slug>` for a named Letterboxd list.
-- `extrasFile` — where movie-bot's `/cine` writes. Relative to this directory.
-- `commandBot` — the bot that answers `/cine`, named in a footer on every alert.
+- `extrasFile` — where `/cine` writes. Relative to this directory.
   These notifications are *sent* by the token in `.env`, which is a different bot
   from the one that *listens*, so the footer says where commands go. Set it to
   `null` if you ever put both on one bot.
@@ -303,18 +323,25 @@ you need one of them.
 
 ### Adding movies from Telegram
 
-`/cine <title>` in movie-bot walks a short wizard — film, formats, cinemas,
-earliest time — and appends the result to `state/cine-watchlist.json`, which this
-script reads every run. The bot writes, the cron reads; see `../../../movie-bot`.
-Entries with no `slug` are matched by title against the cartelera on every run,
-so a film that has not opened yet waits there until it does.
+`/cine <title>` walks a short wizard — film, formats, cinemas, earliest time —
+and appends the result to `state/cine-watchlist.json`, which this script reads
+every run. Entries with no `slug` are matched by title against the cartelera on
+every run, so a film that has not opened yet waits there until it does.
 
-The bot also mounts this `config.json` read-only, to offer `cinemaChoices` in the
-wizard. Nothing writes to it — the shortlist stays yours to edit here.
+The wizard lives in `talleyrand_bot.py`, a long-lived process kept up by
+`talleyrand-bot.service` (see **Running**). It reads `cinemaChoices` from this
+same `config.json` to build its buttons, and reaches Cinépolis through
+`cinepolis.py` — one client, shared with the cron.
+
+It shares the bot token in `.env` with the cron, which is safe because **only the
+listener ever calls `getUpdates`**; the cron only sends. Two readers of the same
+token fight and drop each other's messages, so never run a second one — note that
+`check_tickets.py --find-chat-id` also calls `getUpdates`, so stop the service
+before using it.
 
 ### Why a JSON file and not a database
 
-The scale is a few dozen entries, one writer (the bot) and one reader (the cron),
+The scale is a few dozen entries, one writer (the listener) and one reader (the cron),
 and writes are already atomic via tmp+rename. A file also stays diffable next to
 the config it extends. A database would earn its place once several people track
 their own lists, or once notification history is worth keeping — and the answer
@@ -344,14 +371,16 @@ cinepolis-las-americas-veracruz             Las Américas Veracruz
 ## Files
 
 ```
-check_tickets.py           entrypoint: filtering, state, Telegram (uv PEP 723 deps)
-cinepolis.py               the four Cinépolis GraphQL endpoints
+check_tickets.py           cron entrypoint: filtering, state, Telegram (uv PEP 723 deps)
+talleyrand_bot.py          long-lived Telegram listener: the /cine wizard
+cine.py                    the watchlist file /cine writes and the cron reads
+cinepolis.py               the four Cinépolis GraphQL endpoints (both halves use it)
 watchlist.py               pins + Letterboxd + /cine → resolved slugs
 config.json                what to watch
 run.sh                     cron entrypoint: PATH + .env + logging
 .env                       Telegram secrets (gitignored)
 state/seen.json            sessionIds already reported (gitignored, auto-pruned)
-state/cine-watchlist.json  written by movie-bot's /cine (gitignored)
+state/cine-watchlist.json  written by /cine (gitignored)
 logs/                      cron output (gitignored, rotated at 1 MB)
 ```
 

@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyTelegramBotAPI>=4.21", "curl_cffi>=0.7"]
+# ///
+"""Talleyrand — the Telegram side of check-tickets.
+
+The cron (`check_tickets.py`) watches Cinépolis and pushes new showtimes. This
+process is the other direction: it listens for `/cine` and writes what you want
+watched into `state/cine-watchlist.json`, which the cron reads on its next run.
+
+The two share one bot token, which is safe because only this process ever calls
+getUpdates — the cron only ever sends. Never run two of these.
+
+Long-lived; meant to be kept up by talleyrand-bot.service.
+"""
+
+import html
+import os
+import signal
+import sys
+
+import telebot
+from telebot import types
+
+import cine
+
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+
+# Who may drive the bot. Unset means "whoever the cron already reports to",
+# which is the owner by definition — open-by-default would be wrong here.
+_allowed_raw = os.environ.get("ALLOWED_CHAT_IDS") or os.environ.get("TELEGRAM_CHAT_ID", "")
+ALLOWED = {int(x) for x in _allowed_raw.replace(" ", "").split(",") if x}
+
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+
+
+def allowed(chat_id):
+    return not ALLOWED or chat_id in ALLOWED
+
+
+def deny(m):
+    bot.reply_to(m, f"Not authorized. Your chat id is <code>{m.chat.id}</code> — "
+                    f"add it to ALLOWED_CHAT_IDS.")
+
+
+# ---- the wizard's scratch space ---------------------------------------------
+# Callback data is capped at 64 bytes and slugs are long, so buttons carry a
+# token into this map instead of the payload itself. A token holds the draft
+# being built across the wizard's three steps. It is memory-only: a restart
+# mid-wizard just means running /cine again.
+_drafts = {}
+_seq = 0
+
+
+def _token(draft):
+    global _seq
+    _seq += 1
+    key = str(_seq)
+    _drafts[key] = draft
+    for stale in list(_drafts)[:-64]:  # bounded over the bot's lifetime
+        _drafts.pop(stale, None)
+    return key
+
+
+def _tick(on):
+    return "✅" if on else "▫️"
+
+
+# ---- handlers ---------------------------------------------------------------
+@bot.message_handler(commands=["start", "help"])
+def cmd_start(m):
+    print(f"[start] chat={m.chat.id}", flush=True)
+    if not allowed(m.chat.id):
+        return deny(m)
+    bot.reply_to(m,
+        "🎬 <b>Cinema watch</b>\n\n"
+        "I watch Cinépolis and message you when new showtimes appear for the "
+        "films you care about.\n\n"
+        "• <code>/cine &lt;title&gt;</code> — watch for it in cinemas\n"
+        "• <code>/cine</code> — show the watchlist, with buttons to remove\n"
+        "• just type a title — same as /cine\n\n"
+        "<i>Your Letterboxd watchlist is already checked automatically; this "
+        "list is for anything extra.</i>")
+
+
+# --- step 2: formats ---------------------------------------------------------
+def _format_step(chat, message_id, key):
+    d = _drafts[key]
+    kb = types.InlineKeyboardMarkup(row_width=3)
+    kb.add(*[types.InlineKeyboardButton(f"{_tick(e in d['experiences'])} {e}",
+                                        callback_data=f"cf:{key}:{i}")
+             for i, e in enumerate(cine.EXPERIENCES)])
+    kb.add(types.InlineKeyboardButton(
+        "▶️ Any format" if not d["experiences"] else "▶️ Next: cinemas",
+        callback_data=f"cfd:{key}"))
+    bot.edit_message_text(
+        f"🍿 <b>{html.escape(d['title'])}</b>\n\nWhich format(s)? Pick any number, "
+        f"or just continue for <i>any format</i>.",
+        chat, message_id, reply_markup=kb)
+
+
+# --- step 3: cinemas ---------------------------------------------------------
+def _cinema_step(chat, message_id, key):
+    d = _drafts[key]
+    options = cine.cinemas_for(d["experiences"])
+    if not options:
+        # Nothing on the shortlist screens that format — say so instead of
+        # offering cinemas that cannot show it.
+        fmt = "/".join(d["experiences"])
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("◀️ Pick another format", callback_data=f"cn:{key}"))
+        return bot.edit_message_text(
+            f"🍿 <b>{html.escape(d['title'])}</b>\n\n"
+            f"No cinema on your shortlist screens <b>{html.escape(fmt)}</b>.\n"
+            f"<i>Add one to cinemaChoices in config.json, or pick another format.</i>",
+            chat, message_id, reply_markup=kb)
+    d["_cinemas"] = [c["id"] for c in options]
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(*[types.InlineKeyboardButton(f"{_tick(c['id'] in d['cinemas'])} {c['name']}",
+                                        callback_data=f"cc:{key}:{i}")
+             for i, c in enumerate(options)])
+    kb.add(types.InlineKeyboardButton(
+        "▶️ Default cinemas" if not d["cinemas"] else "▶️ Next: earliest time",
+        callback_data=f"ccd:{key}"))
+    fmt = "/".join(d["experiences"]) or "any format"
+    note = "" if len(options) == len(cine.cinema_choices()) else "\n<i>Only cinemas that screen it.</i>"
+    bot.edit_message_text(
+        f"🍿 <b>{html.escape(d['title'])}</b> · {html.escape(fmt)}\n\nWhich cinemas?{note}",
+        chat, message_id, reply_markup=kb)
+
+
+# --- step 4: earliest time ---------------------------------------------------
+def _hour_step(chat, message_id, key):
+    d = _drafts[key]
+    kb = types.InlineKeyboardMarkup(row_width=3)
+    kb.add(*[types.InlineKeyboardButton(label, callback_data=f"ct:{key}:{i}")
+             for i, (_, label) in enumerate(cine.HOUR_CHOICES)])
+    bot.edit_message_text(
+        f"🍿 <b>{html.escape(d['title'])}</b>\n\nEarliest showtime you would go to?",
+        chat, message_id, reply_markup=kb)
+
+
+def _render_cine(chat):
+    entries = cine.load().get("movies") or []
+    if not entries:
+        return bot.send_message(chat,
+            "🍿 <b>Cinema watchlist</b> is empty.\n\n"
+            "Your Letterboxd watchlist is already being checked automatically — "
+            "this list is for anything <i>extra</i>.\n\n"
+            "<code>/cine dune</code> to add one.")
+    kb = types.InlineKeyboardMarkup()
+    lines = ["🍿 <b>Cinema watchlist</b> (extra to Letterboxd)\n"]
+    for i, e in enumerate(entries, 1):
+        waiting = "  ⏳ <i>not in cartelera yet</i>" if not e.get("slug") else ""
+        lines.append(f"{i}. <b>{html.escape(e.get('title') or e['query'])}</b>{waiting}\n"
+                     f"    <i>{html.escape(cine.describe(e))}</i>")
+        kb.add(types.InlineKeyboardButton(
+            f"🗑 {i}. {e.get('title') or e.get('query')}"[:60],
+            callback_data="cx:" + _token({"key": cine._key(e)})))
+    bot.send_message(chat, "\n".join(lines), reply_markup=kb)
+
+
+def _offer(m, term):
+    """Search Cinépolis for `term` and offer the matches as buttons."""
+    try:
+        results = cine.search(term)[:6]
+    except Exception as e:
+        return bot.reply_to(m, f"⚠️ Cinépolis error: {html.escape(str(e))}")
+
+    kb = types.InlineKeyboardMarkup()
+    for r in results:
+        kb.add(types.InlineKeyboardButton(r["name"][:60], callback_data="cn:" + _token(
+            {"slug": r["id"], "title": r["name"], "query": term,
+             "experiences": [], "cinemas": [], "minHour": None})))
+    # Cinépolis only knows films it has already booked, so an unreleased title
+    # finds nothing. Keeping the raw query lets the cron pick it up on release.
+    kb.add(types.InlineKeyboardButton(
+        f"⏳ Track “{term}” until it opens"[:60], callback_data="cn:" + _token(
+            {"slug": None, "title": term, "query": term,
+             "experiences": [], "cinemas": [], "minHour": None})))
+
+    head = ("Pick the one to track:" if results else
+            f"Nothing in the cartelera matches <b>{html.escape(term)}</b> yet — "
+            f"it may not have opened.")
+    bot.reply_to(m, head, reply_markup=kb)
+
+
+@bot.message_handler(commands=["cine"])
+def cmd_cine(m):
+    print(f"[cine] chat={m.chat.id} text={m.text!r}", flush=True)
+    if not allowed(m.chat.id):
+        return deny(m)
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        return _render_cine(m.chat.id)
+    _offer(m, parts[1].strip())
+
+
+@bot.callback_query_handler(
+    func=lambda c: c.data.split(":")[0] in ("cn", "cf", "cfd", "cc", "ccd", "ct", "cx"))
+def on_cine_cb(c):
+    chat = c.message.chat.id
+    if not allowed(chat):
+        return bot.answer_callback_query(c.id, "Not authorized")
+
+    parts = c.data.split(":")
+    kind, key = parts[0], parts[1]
+    arg = parts[2] if len(parts) > 2 else None
+
+    draft = _drafts.get(key)
+    if draft is None:
+        return bot.answer_callback_query(c.id, "That button expired — run /cine again")
+
+    if kind == "cx":
+        entries = cine.load().get("movies") or []
+        index = next((i for i, e in enumerate(entries) if cine._key(e) == draft["key"]), None)
+        gone = cine.remove(index)
+        bot.answer_callback_query(c.id, "Removed" if gone else "Already gone")
+        print(f"[cine] chat={chat} removed {(gone or {}).get('title')!r}", flush=True)
+        return _render_cine(chat)
+
+    mid = c.message.message_id
+    if kind == "cn":                                    # movie picked → formats
+        bot.answer_callback_query(c.id)
+        return _format_step(chat, mid, key)
+
+    if kind == "cf":                                    # toggle one format
+        exp = cine.EXPERIENCES[int(arg)]
+        draft["experiences"] = ([e for e in draft["experiences"] if e != exp]
+                               if exp in draft["experiences"]
+                               else draft["experiences"] + [exp])
+        # Narrowing the format can drop a cinema that cannot screen it.
+        allowed_ids = {x["id"] for x in cine.cinemas_for(draft["experiences"])}
+        draft["cinemas"] = [x for x in draft["cinemas"] if x in allowed_ids]
+        bot.answer_callback_query(c.id)
+        return _format_step(chat, mid, key)
+
+    if kind == "cfd":
+        bot.answer_callback_query(c.id)
+        return _cinema_step(chat, mid, key)
+
+    if kind == "cc":                                    # toggle one cinema
+        cid = draft["_cinemas"][int(arg)]
+        draft["cinemas"] = ([x for x in draft["cinemas"] if x != cid]
+                            if cid in draft["cinemas"] else draft["cinemas"] + [cid])
+        bot.answer_callback_query(c.id)
+        return _cinema_step(chat, mid, key)
+
+    if kind == "ccd":
+        bot.answer_callback_query(c.id)
+        return _hour_step(chat, mid, key)
+
+    # kind == "ct": last step, save it
+    draft["minHour"] = cine.HOUR_CHOICES[int(arg)][0]
+    entry, created = cine.add(
+        draft["query"], slug=draft["slug"], title=draft["title"],
+        experiences=draft["experiences"], cinemas=draft["cinemas"],
+        min_hour=draft["minHour"], chat_id=chat)
+    bot.answer_callback_query(c.id, "Tracking" if created else "Updated")
+    print(f"[cine] chat={chat} {'added' if created else 'updated'} {entry['title']!r} "
+          f"slug={entry['slug']} {cine.describe(entry)}", flush=True)
+
+    waiting = "" if entry["slug"] else "\n⏳ Not in the cartelera yet — I'll keep checking."
+    bot.edit_message_text(
+        f"🍿 Tracking <b>{html.escape(entry['title'])}</b>\n"
+        f"<i>{html.escape(cine.describe(entry))}</i>{waiting}\n\n"
+        f"You'll get a message when new showtimes appear.", chat, c.message.message_id)
+
+
+@bot.message_handler(func=lambda m: True, content_types=["text"])
+def on_text(m):
+    """This bot has one job, so a bare title means the same as /cine <title>."""
+    print(f"[text] chat={m.chat.id} text={m.text!r}", flush=True)
+    if not allowed(m.chat.id):
+        return deny(m)
+    term = (m.text or "").strip()
+    if term:
+        _offer(m, term)
+
+
+def _shutdown(signum, _frame):
+    # systemd stops us with SIGTERM on every restart. Without this the process
+    # dies mid-poll with a non-zero status and the journal reports a failure
+    # that never happened.
+    print(f"[talleyrand] signal {signum}; stopping", flush=True)
+    bot.stop_polling()
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    print(f"[talleyrand] listening; allowed={sorted(ALLOWED) or 'ANY'}", flush=True)
+    bot.infinity_polling(timeout=30, long_polling_timeout=30)

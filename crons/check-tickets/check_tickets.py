@@ -7,7 +7,7 @@
 
 What to watch comes from three places (see watchlist.py): slugs pinned in
 config.json, your Letterboxd watchlist via the local bridge, and titles added
-from Telegram with movie-bot's /cine command.
+from Telegram with /cine, which talleyrand_bot.py handles.
 
 Each movie carries its own preferences — which formats, which cinemas, how late
 — resolved from three layers: the entry /cine wrote, any matching config `rule`,
@@ -165,11 +165,8 @@ def format_message(shows: list[dict], movies: dict[str, dict], names: dict[str, 
     if len(text) > 4000:  # last-resort guard: many movies at once
         text = text[:3900].rsplit("\n", 1)[0] + "\n\n<i>… mensaje truncado</i>"
 
-    # These alerts and the /cine command live on two different bots, so say
-    # which one takes commands — appended after truncation so it always shows.
-    bot = cfg.get("commandBot")
-    if bot:
-        text += f"\n\n➕ ¿Falta una peli? <code>/cine</code> en {html.escape(bot)}"
+    # Appended after truncation so the hint always survives a long message.
+    text += "\n\n➕ ¿Falta una peli? <code>/cine</code>"
     return text
 
 
