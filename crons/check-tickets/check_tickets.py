@@ -382,6 +382,13 @@ def main() -> int:
         state["seen"][show["sessionId"]] = {"datetime": show["datetime"], "cinemaId": show["cinemaId"]}
     state["seen"] = prune(state["seen"])
     state["lastRun"] = datetime.now().isoformat(timespec="seconds")
+    # What /watching lists. Recorded here because resolving costs two carteleras
+    # — far too slow to repeat inside a Telegram handler.
+    state["watching"] = [
+        {"key": m["key"], "chain": m["chain"], "slug": m["slug"],
+         "title": m["title"], "source": m["source"], "prefs": m["prefs"]}
+        for m in watched
+    ]
     save_state(state)
 
     return 0

@@ -23,6 +23,12 @@ import cinepolis
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
 CINE_FILE = HERE / "state" / "cine-watchlist.json"
+# Targets the cron must skip. Needed because a pin lives in config.json and a
+# Letterboxd match lives on letterboxd.com — neither can be deleted from here,
+# so "stop watching this" has to be recorded rather than enacted.
+IGNORE_FILE = HERE / "state" / "cine-ignored.json"
+# What the last cron run actually resolved, so /watching costs no network.
+STATE_FILE = HERE / "state" / "seen.json"
 
 # Cinépolis' real experience names, by how common they are nationwide. The
 # picker offers these; "any" is the empty list rather than an entry here.
@@ -200,6 +206,55 @@ def describe(entry: dict) -> str:
     if entry.get("minHour") is not None:
         bits.append(f"from {entry['minHour']:02d}:00")
     return " · ".join(bits)
+
+
+# ---- what the cron is watching, and what it has been told to skip ----------
+def watching() -> list[dict]:
+    """The targets the last run resolved, newest state on disk wins.
+
+    Read rather than recomputed: resolving means fetching both carteleras, far
+    too slow to do inside a Telegram handler, and the cron has just done it.
+    """
+    try:
+        return json.loads(STATE_FILE.read_text()).get("watching") or []
+    except (json.JSONDecodeError, OSError):
+        return []
+
+
+def load_ignored() -> dict:
+    try:
+        data = json.loads(IGNORE_FILE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+    return data.get("ignored") or {}
+
+
+def _save_ignored(ignored: dict) -> None:
+    IGNORE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = IGNORE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"ignored": ignored}, ensure_ascii=False, indent=1))
+    tmp.replace(IGNORE_FILE)
+
+
+def ignore(key: str, title: str, chat_id: int | None = None) -> None:
+    """Stop reporting one target. Reversible with `unignore`."""
+    with _lock:
+        ignored = load_ignored()
+        ignored[key] = {
+            "title": title,
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "by": chat_id,
+        }
+        _save_ignored(ignored)
+
+
+def unignore(key: str) -> dict | None:
+    with _lock:
+        ignored = load_ignored()
+        gone = ignored.pop(key, None)
+        if gone is not None:
+            _save_ignored(ignored)
+    return gone
 
 
 def remove(index: int | None) -> dict | None:

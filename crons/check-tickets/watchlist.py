@@ -181,6 +181,14 @@ def merge_prefs(cfg: dict, movie: dict, billed_movie: dict) -> dict:
     return prefs
 
 
+def load_ignored(path: Path) -> dict:
+    """Targets the bot has been told to stop reporting, keyed `chain:id`."""
+    try:
+        return (json.loads(path.read_text()) or {}).get("ignored") or {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
 def split_chains(venues: list[str]) -> tuple[list[str], list[str]]:
     """A mixed venue list → (cinepolis ids, cineteca ids)."""
     cineteca_ids = [v for v in venues if cineteca.owns(v)]
@@ -272,6 +280,16 @@ def resolve(cfg: dict, extras_path: Path, log) -> list[dict]:
         if len(watched) > before:
             matched += 1
     log(f"letterboxd: {matched} watchlist film(s) are in a cartelera")
+
+    # Dropped last, so a target ignored by hand stays ignored no matter which
+    # source claimed it — a pin and a Letterboxd match reach the same key.
+    ignored = load_ignored(extras_path.parent / "cine-ignored.json")
+    if ignored:
+        skipped = [k for k in watched if k in ignored]
+        for key in skipped:
+            del watched[key]
+        if skipped:
+            log(f"ignored: {len(skipped)} target(s) skipped by /watching")
 
     for key, movie in watched.items():
         movie["prefs"] = merge_prefs(cfg, movie, by_key.get(key) or {})

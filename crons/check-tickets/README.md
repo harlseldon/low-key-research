@@ -411,6 +411,28 @@ token fight and drop each other's messages, so never run a second one — note t
 `check_tickets.py --find-chat-id` also calls `getUpdates`, so stop the service
 before using it.
 
+### `/watching` — what is actually being checked
+
+`/cine` lists only what you added by Telegram. `/watching` lists every target
+the last run resolved — pins, Letterboxd matches and Telegram entries alike —
+grouped by chain, each with a 🗑.
+
+It reads `state/seen.json`'s `watching` key, which the cron writes at the end of
+every run, rather than resolving again: resolving means fetching both carteleras
+and is far too slow for a Telegram handler. So the list is at most one tick
+(10 min) stale.
+
+Each line describes the target using **only its own chain's venues**, since
+preferences carry one mixed list. A target with no venue in its own chain is
+flagged — that is the same case the log reports as `no cinema selected,
+skipped`, and ✏️ in `/cine` is the fix.
+
+🗑 cannot *delete* a pin or a Letterboxd film: one lives in `config.json` and
+the other on letterboxd.com. It records the target in
+`state/cine-ignored.json` instead, which `watchlist.resolve` drops at the very
+end — after every source has been merged, so a title ignored once stays ignored
+no matter which source claims it next. ↩️ in the same view puts it back.
+
 ### Why a JSON file and not a database
 
 The scale is a few dozen entries, one writer (the listener) and one reader (the cron),
@@ -455,6 +477,7 @@ run.sh                     cron entrypoint: PATH + .env + logging
 state/seen.json            sessionIds already reported (gitignored, auto-pruned)
 state/cine-watchlist.json  written by /cine (gitignored)
 state/cineteca-titles.json original titles by film_id, fetched once (gitignored)
+state/cine-ignored.json    targets /watching was told to skip (gitignored)
 logs/                      cron output (gitignored, rotated at 1 MB)
 ```
 

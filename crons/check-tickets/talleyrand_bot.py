@@ -79,6 +79,7 @@ def cmd_start(m):
         "films you care about.\n\n"
         "• <code>/cine &lt;title&gt;</code> — watch for it in cinemas\n"
         "• <code>/cine</code> — show the watchlist, with buttons to edit or remove\n"
+        "• <code>/watching</code> — everything being watched, with 🗑 to stop one\n"
         "• just type a title — same as /cine\n\n"
         "<i>Your Letterboxd watchlist is already checked automatically; this "
         "list is for anything extra.</i>")
@@ -234,6 +235,80 @@ def _offer(m, term):
     bot.reply_to(m, head, reply_markup=kb)
 
 
+SOURCE_ICON = {"pinned": "📌", "letterboxd": "🟠", "telegram": "💬"}
+
+
+def _target_prefs(target):
+    """Describe a target using only its own chain's venues.
+
+    Preferences carry one mixed list, so a Cinépolis target would otherwise
+    claim the Cineteca sedes it will never be polled at.
+    """
+    prefs = dict(target["prefs"])
+    mine = [c for c in (prefs.get("cinemas") or [])
+            if cine.chain_of(c) == target["chain"]]
+    if not mine:
+        # Exactly the case the cron logs as "no cinema selected, skipped".
+        return "⚠️ no sede chosen here — not being checked"
+    prefs["cinemas"] = mine
+    return cine.describe(prefs)
+
+
+def _render_watching(chat):
+    """Everything the last cron run resolved, grouped by chain, each removable."""
+    ignored = cine.load_ignored()
+    # Filtered here as well as in the cron: the list is the *last* run's work,
+    # so without this a title stays on screen for up to ten minutes after you
+    # tap 🗑 and the button appears to have done nothing.
+    targets = [t for t in cine.watching() if t["key"] not in ignored]
+
+    if not targets and not ignored:
+        return bot.send_message(chat,
+            "🎬 Nothing resolved yet.\n\n"
+            "<i>This lists what the last run actually watched — wait for the "
+            "next tick (every 10 min), then ask again.</i>")
+
+    kb = types.InlineKeyboardMarkup()
+    lines = [f"🎬 <b>Watching now</b> ({len(targets)})"]
+
+    by_chain = {}
+    for t in targets:
+        by_chain.setdefault(t["chain"], []).append(t)
+
+    for chain, label in cine.CHAINS:
+        group = by_chain.get(chain) or []
+        if not group:
+            continue
+        lines.append(f"\n{label}")
+        for t in sorted(group, key=lambda x: x["title"].lower()):
+            icon = SOURCE_ICON.get(t["source"], "🎞")
+            lines.append(f"  {icon} <b>{html.escape(t['title'])}</b>\n"
+                         f"      <i>{html.escape(_target_prefs(t))}</i>")
+            kb.row(types.InlineKeyboardButton(
+                f"🗑 {t['title']}"[:58],
+                callback_data="cw:" + _token({"key": t["key"], "title": t["title"]})))
+
+    if ignored:
+        lines.append("\n🚫 <b>Ignored</b>")
+        for key, info in sorted(ignored.items(), key=lambda kv: kv[1].get("title", "")):
+            lines.append(f"  <s>{html.escape(info.get('title') or key)}</s>")
+            kb.row(types.InlineKeyboardButton(
+                f"↩️ {info.get('title') or key}"[:58],
+                callback_data="cu:" + _token({"key": key})))
+
+    lines.append("\n<i>🗑 stops reporting a title without touching your "
+                 "Letterboxd watchlist or the pins in config.</i>")
+    bot.send_message(chat, "\n".join(lines), reply_markup=kb)
+
+
+@bot.message_handler(commands=["watching"])
+def cmd_watching(m):
+    print(f"[watching] chat={m.chat.id}", flush=True)
+    if not allowed(m.chat.id):
+        return deny(m)
+    _render_watching(m.chat.id)
+
+
 @bot.message_handler(commands=["cine"])
 def cmd_cine(m):
     print(f"[cine] chat={m.chat.id} text={m.text!r}", flush=True)
@@ -247,7 +322,8 @@ def cmd_cine(m):
 
 @bot.callback_query_handler(
     func=lambda c: c.data.split(":")[0] in (
-        "cn", "cg", "cgd", "cf", "cfd", "cfb", "cc", "ccd", "ct", "cx", "ce"))
+        "cn", "cg", "cgd", "cf", "cfd", "cfb", "cc", "ccd", "ct", "cx", "ce",
+        "cw", "cu"))
 def on_cine_cb(c):
     chat = c.message.chat.id
     if not allowed(chat):
@@ -260,6 +336,18 @@ def on_cine_cb(c):
     draft = _drafts.get(key)
     if draft is None:
         return bot.answer_callback_query(c.id, "That button expired — run /cine again")
+
+    if kind == "cw":                                    # stop watching a target
+        cine.ignore(draft["key"], draft.get("title") or draft["key"], chat_id=chat)
+        bot.answer_callback_query(c.id, "Ignored")
+        print(f"[watching] chat={chat} ignored {draft['key']}", flush=True)
+        return _render_watching(chat)
+
+    if kind == "cu":                                    # watch it again
+        gone = cine.unignore(draft["key"])
+        bot.answer_callback_query(c.id, "Back on" if gone else "Already back")
+        print(f"[watching] chat={chat} un-ignored {draft['key']}", flush=True)
+        return _render_watching(chat)
 
     if kind == "cx":
         entries = cine.load().get("movies") or []
@@ -398,5 +486,15 @@ def _shutdown(signum, _frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+    try:
+        # Puts the commands in Telegram's menu; without it /watching is only
+        # discoverable by reading /help.
+        bot.set_my_commands([
+            types.BotCommand("cine", "Add a film, or list what you added"),
+            types.BotCommand("watching", "Everything being watched, with 🗑"),
+            types.BotCommand("help", "What this bot does"),
+        ])
+    except Exception as exc:  # cosmetic; never keep the bot from starting
+        print(f"[talleyrand] could not set command menu: {exc}", flush=True)
     print(f"[talleyrand] listening; allowed={sorted(ALLOWED) or 'ANY'}", flush=True)
     bot.infinity_polling(timeout=30, long_polling_timeout=30)
