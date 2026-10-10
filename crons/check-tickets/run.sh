@@ -27,4 +27,13 @@ fi
 
 exec >>"$LOG" 2>&1
 
+# Only one run at a time. Two overlapping runs each see the same showtimes as
+# unseen and both notify, so a slow run colliding with the next cron tick sends
+# the alert twice. Adding Cineteca made a run long enough for that to matter.
+exec 9>"$HERE/.run.lock"
+if ! flock -n 9; then
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] another run still going; skipping this tick"
+  exit 0
+fi
+
 uv run --quiet "$HERE/check_tickets.py" "$@"

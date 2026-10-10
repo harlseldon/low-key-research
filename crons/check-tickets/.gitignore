@@ -2,3 +2,4 @@
 state/
 logs/
 __pycache__/
+.run.lock
