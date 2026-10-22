@@ -110,9 +110,16 @@ def all_cinemas(cfg: dict, extras_path: Path, log) -> list[str]:
 def best_match(title: str, year: int | None, billed: list[dict], threshold: float) -> tuple[dict, float] | None:
     """Closest cartelera entry to `title`, or None.
 
-    Both of a movie's titles are candidates: `originalName` carries the English
-    title a Letterboxd entry will use, `name` the localised one a person typing
-    into Telegram is more likely to reach for.
+    Every name a film is known by is a candidate: `originalName` carries the
+    English title a Letterboxd entry will use, `name` the localised one a
+    person typing into Telegram is more likely to reach for, and `altTitles`
+    whatever TMDB knows besides.
+
+    That last one is not redundant. Cineteca programmes world cinema under
+    Spanish titles and frequently publishes no original title at all, and even
+    when it does the original can be in a third language — *Tierra de mi padre*
+    is *Fatherland* on Letterboxd and `Ojczyzna` in Polish, so the two sides
+    only meet through the wider set.
     """
     target = normalize(title)
     if not target:
@@ -120,7 +127,9 @@ def best_match(title: str, year: int | None, billed: list[dict], threshold: floa
 
     best: tuple[dict, float] | None = None
     for movie in billed:
-        for candidate in (movie.get("originalName"), movie.get("name")):
+        candidates = [movie.get("originalName"), movie.get("name")]
+        candidates += movie.get("altTitles") or []
+        for candidate in candidates:
             candidate = normalize(candidate)
             if not candidate:
                 continue

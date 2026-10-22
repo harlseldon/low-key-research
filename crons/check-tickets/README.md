@@ -96,6 +96,33 @@ Three differences from Cinépolis are inherent, not missing work:
 - **No date on a showtime.** The endpoint answers one `fecha` at a time, so the
   date comes from the query and is pinned back onto each showtime.
 
+### Matching a Spanish-only programme: TMDB
+
+Cineteca programmes world cinema under Spanish release titles. *Tierra de mi
+padre* is *Fatherland* on Letterboxd — and `Ojczyzna` in the original Polish,
+so **even a perfect scrape of Cineteca's own original-title field would not
+have matched it**. Roughly a third of its films publish no original title at
+all.
+
+What bridges the two is the full alternate-title set, so `tmdb.py` fetches it
+once per film and caches it beside the scraped titles. `best_match` then tries
+every name a film is known by.
+
+This is **optional**. Without a key nothing breaks: matching falls back to the
+titles the two chains publish themselves, and the run logs that it is doing so.
+To turn it on, put a free key from themoviedb.org (Settings → API) in `.env`:
+
+```sh
+TMDB_API_KEY=...
+# optional, defaults to es-MX — the language Cineteca's titles are in
+TMDB_LANGUAGE=es-MX
+```
+
+The first run after that looks up every film in the window, so expect it to
+take a minute and to surface films that were silently unmatched before. A film
+TMDB genuinely does not have is marked `tmdbDone` and never asked about again;
+a network failure is not marked, so it retries.
+
 ### Why the original titles are scraped
 
 The cartelera JSON carries only the Spanish `titulo`, which a Letterboxd
@@ -470,6 +497,7 @@ talleyrand_bot.py          long-lived Telegram listener: the /cine wizard
 cine.py                    the watchlist file /cine writes and the cron reads
 cinepolis.py               the four Cinépolis GraphQL endpoints (both halves use it)
 cineteca.py                Cineteca Nacional: cartelera JSON + original-title scrape
+tmdb.py                    alternate titles, so Spanish-only programmes match
 watchlist.py               pins + Letterboxd + /cine → resolved slugs
 config.json                what to watch
 run.sh                     cron entrypoint: PATH + .env + logging

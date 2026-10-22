@@ -25,6 +25,8 @@ from pathlib import Path
 
 from curl_cffi import requests
 
+import tmdb
+
 CARTELERA_URL = "https://www.cinetecanacional.net/ProyectoAlt/obtener_cartelera.php"
 DETAIL_URL = "https://www.cinetecanacional.net/detallePelicula.php"
 IMPERSONATE = "chrome"
@@ -130,12 +132,20 @@ def _detail(film_id: str) -> dict:
     }
 
 
-def titles(film_ids: list[str], cache_path: Path, log=None) -> dict[str, dict]:
-    """Original titles for `film_ids`, fetching only the ones not yet cached."""
+def titles(film_ids: list[str], cache_path: Path, names_by_id: dict[str, str],
+           log=None) -> dict[str, dict]:
+    """Every known name for `film_ids`, fetching only what is not yet cached.
+
+    Two sources, both cached forever because neither answer changes:
+    Cineteca's own detail page, and TMDB's alternate-title set. The second is
+    what makes a Spanish-only programme reachable from an English watchlist.
+    """
     try:
         cache = json.loads(cache_path.read_text())
     except (json.JSONDecodeError, OSError):
         cache = {}
+
+    dirty = False
 
     missing = [f for f in film_ids if f not in cache]
     for film_id in missing:
@@ -145,15 +155,51 @@ def titles(film_ids: list[str], cache_path: Path, log=None) -> dict[str, dict]:
             if log:
                 log(f"warning: cineteca detail {film_id}: {exc}")
             cache[film_id] = {}  # cache the failure too; retried on next release
+        dirty = True
+    if missing and log:
+        log(f"cineteca: scraped {len(missing)} new detail page(s)")
 
-    if missing:
+    if tmdb.enabled():
+        # `tmdbDone` rather than a truthy check: a film TMDB genuinely does not
+        # have must not be looked up again on every run, but a network failure
+        # must be.
+        pending = [f for f in film_ids if not (cache.get(f) or {}).get("tmdbDone")]
+        asked = 0
+        for film_id in pending:
+            entry = cache.setdefault(film_id, {})
+            spanish = names_by_id.get(film_id)
+            if not spanish:
+                continue
+            try:
+                found = tmdb.names(spanish, _as_year(entry.get("releaseDate")))
+            except Exception as exc:
+                if log:
+                    log(f"warning: tmdb {spanish!r}: {exc}")
+                continue  # not marked done, so retried next run
+            entry["altTitles"] = found["titles"]
+            entry["tmdbDone"] = True
+            if found["year"] and not entry.get("releaseDate"):
+                entry["releaseDate"] = str(found["year"])
+            asked += 1
+            dirty = True
+        if asked and log:
+            log(f"tmdb: resolved alternate titles for {asked} film(s)")
+    elif log and any(not (cache.get(f) or {}).get("originalName") for f in film_ids):
+        log("tmdb: no TMDB_API_KEY set — Spanish-only titles stay unmatched")
+
+    if dirty:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=1, sort_keys=True))
         tmp.replace(cache_path)
-        if log:
-            log(f"cineteca: looked up {len(missing)} new original title(s)")
     return cache
+
+
+def _as_year(value) -> int | None:
+    try:
+        return int(str(value)[:4])
+    except (TypeError, ValueError):
+        return None
 
 
 # ---- the two functions the pipeline actually calls ---------------------------
@@ -164,12 +210,14 @@ def cartelera(cache_path: Path, log=None) -> list[dict]:
     for data in days.values():
         for film in data:
             films.setdefault(film["film_id"], film)
-    extra = titles(sorted(films), cache_path, log=log)
+    spanish = {fid: f["titulo"] for fid, f in films.items()}
+    extra = titles(sorted(films), cache_path, spanish, log=log)
     return [
         {
             "id": film_id,
             "name": film["titulo"],
             "originalName": (extra.get(film_id) or {}).get("originalName"),
+            "altTitles": (extra.get(film_id) or {}).get("altTitles") or [],
             "releaseDate": (extra.get(film_id) or {}).get("releaseDate"),
             "chain": CHAIN,
         }
