@@ -47,21 +47,27 @@ RUN_LOCK = HERE / ".run.lock"
 UV = shutil.which("uv") or "/usr/bin/uv"
 
 
-def _check_now() -> str:
+def _check_now(entry_key: str | None = None) -> str:
     """Poll once, right now. Returns a line describing what happened.
 
-    The poll sends its own alert if it finds anything; this only reports back
-    whether it did, so an edit can be confirmed without waiting for the tick.
+    With an `entry_key` this asks for one film's showtimes outright, reported
+    whether or not they have been seen before — pressing "check now" just after
+    changing what a film tracks is asking what it has, not what changed. The
+    periodic run keeps the opposite meaning, and this does not disturb it: the
+    one-film listing leaves seen.json alone.
     """
+    cmd = [UV, "run", "--quiet", str(HERE / "check_tickets.py")]
+    if entry_key:
+        cmd += ["--show-entry", entry_key]
+
     with open(RUN_LOCK, "w") as fh:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return "⏳ A check was already running — its results are on their way."
         try:
-            proc = subprocess.run(
-                [UV, "run", "--quiet", str(HERE / "check_tickets.py")],
-                cwd=HERE, capture_output=True, text=True, timeout=600)
+            proc = subprocess.run(cmd, cwd=HERE, capture_output=True,
+                                  text=True, timeout=600)
         except subprocess.TimeoutExpired:
             return "⚠️ The check took too long and was stopped."
 
@@ -70,6 +76,12 @@ def _check_now() -> str:
         last = [l for l in out.strip().splitlines() if l.strip()]
         detail = html.escape(last[-1][:200]) if last else f"exit {proc.returncode}"
         return f"⚠️ The check failed:\n<code>{detail}</code>"
+
+    sent = re.search(r"show-entry .*: sent (\d+) showtime", out)
+    if sent:
+        return f"✅ {sent.group(1)} función(es) — listed above."
+    if "show-entry" in out:
+        return "✅ Checked — nothing on for that film right now."
 
     hit = re.search(r"notified (\d+) new showtime", out)
     if hit:
@@ -80,9 +92,9 @@ def _check_now() -> str:
     return f"✅ Checked {watching.group(1)} target(s)." if watching else "✅ Checked."
 
 
-def _check_in_background(chat, message_id):
+def _check_in_background(chat, message_id, entry_key=None):
     def work():
-        result = _check_now()
+        result = _check_now(entry_key)
         try:
             bot.edit_message_text(result, chat, message_id)
         except Exception as exc:
@@ -90,9 +102,11 @@ def _check_in_background(chat, message_id):
     threading.Thread(target=work, daemon=True).start()
 
 
-def _start_check(chat):
-    sent = bot.send_message(chat, "🔄 Checking both carteleras now…")
-    _check_in_background(chat, sent.message_id)
+def _start_check(chat, entry_key=None):
+    sent = bot.send_message(
+        chat, "🔄 Looking up its showtimes…" if entry_key
+        else "🔄 Checking both carteleras now…")
+    _check_in_background(chat, sent.message_id, entry_key)
 
 
 def allowed(chat_id):
@@ -408,7 +422,7 @@ def on_cine_cb(c):
 
     if kind == "cr":                                    # check right now
         bot.answer_callback_query(c.id, "Checking…")
-        return _start_check(chat)
+        return _start_check(chat, draft.get("entry"))
 
     if kind == "cw":                                    # stop watching a target
         cine.ignore(draft["key"], draft.get("title") or draft["key"], chat_id=chat)
@@ -531,7 +545,9 @@ def on_cine_cb(c):
 
     waiting = "" if entry["slug"] else "\n⏳ Not in the cartelera yet — I'll keep checking."
     kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("🔄 Check now", callback_data="cr:" + _token({})))
+    kb.add(types.InlineKeyboardButton(
+        "🔄 Show its showtimes",
+        callback_data="cr:" + _token({"entry": cine.entry_key(entry)})))
     bot.edit_message_text(
         f"🍿 Tracking <b>{html.escape(entry['title'])}</b>\n"
         f"<i>{html.escape(cine.describe(entry))}</i>{waiting}\n\n"

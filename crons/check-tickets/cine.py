@@ -146,8 +146,14 @@ def _save(data: dict) -> None:
     tmp.replace(CINE_FILE)
 
 
-def _key(entry: dict) -> str:
+def entry_key(entry: dict) -> str:
+    """Identifies one watchlist entry. The single source of truth: the cron
+    tags its targets with this so the bot can ask about one film by name."""
     return entry.get("slug") or ("?" + _norm(entry.get("query", "")))
+
+
+# Kept because the wizard and the list already call it.
+_key = entry_key
 
 
 def _norm(text: str | None) -> str:

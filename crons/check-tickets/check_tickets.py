@@ -73,6 +73,32 @@ def describe(prefs: dict) -> str:
     return f"{exps}{hour}"
 
 
+def poll(movie: dict, cfg: dict) -> list[dict]:
+    """Every showtime of one target that matches its preferences."""
+    prefs = movie["prefs"]
+    venues, _ = _venues_for(movie, prefs)
+    if not venues:
+        # Normal rather than exceptional: a film matched at both chains while
+        # only one of them has a cinema selected.
+        log(f"  {movie['key']}: no {movie['chain']} cinema selected, skipped")
+        return []
+    try:
+        if movie["chain"] == cineteca.CHAIN:
+            shows = cineteca.showtimes(movie["slug"], venues, log=log)
+        else:
+            shows = cinepolis.showtimes(
+                cfg["countryId"], movie["slug"], venues, cfg["timezone"])
+    except Exception as exc:
+        # One bad slug must not cost us the other movies' showtimes.
+        log(f"warning: {movie['key']}: {exc}")
+        return []
+    hits = [s for s in shows if matches(s, prefs)]
+    for hit in hits:
+        hit["movieKey"] = movie["key"]
+    log(f"  {movie['key']}: {len(hits)}/{len(shows)} showtime(s) match ({describe(prefs)})")
+    return hits
+
+
 def _venues_for(movie: dict, prefs: dict) -> tuple[list[str], list[str]]:
     """Split a movie's chosen cinemas into (this target's chain, the other's).
 
@@ -187,7 +213,7 @@ def _pack(items: list[tuple[tuple, str]]) -> list[list[str]]:
 
 
 def format_messages(shows: list[dict], movies: dict[str, dict],
-                    names: dict[str, str], cfg: dict) -> list[str]:
+                    names: dict[str, str], cfg: dict, title: str = "") -> list[str]:
     """The alert, as one or more messages. Every showtime is included."""
     country = cfg["countryId"].lower()
 
@@ -238,7 +264,7 @@ def format_messages(shows: list[dict], movies: dict[str, dict],
     out = []
     for n, lines in enumerate(chunks, 1):
         part = f" ({n}/{len(chunks)})" if len(chunks) > 1 else ""
-        head = f"🎬 <b>{len(shows)} nueva(s) función(es)</b>{part}"
+        head = (title or f"🎬 <b>{len(shows)} nueva(s) función(es)</b>") + part
         body = "\n".join([head] + lines)
         if n == len(chunks):
             body += "\n\n➕ ¿Falta una peli? <code>/cine</code>"
@@ -316,6 +342,9 @@ def main() -> int:
     parser.add_argument("--notify-first-run", action="store_true", help="notify even when the state file is new")
     parser.add_argument("--test-telegram", action="store_true", help="send a test message and exit")
     parser.add_argument("--find-chat-id", action="store_true", help="list chat ids that have messaged the bot")
+    parser.add_argument("--show-entry", metavar="KEY",
+                        help="send every current showtime for one /cine entry, "
+                             "whether or not it has been reported before")
     args = parser.parse_args()
 
     if args.find_chat_id:
@@ -339,6 +368,38 @@ def main() -> int:
     watched = watchlist.resolve(cfg, extras_path, log)
     movies = {m["key"]: m for m in watched}
 
+    if args.show_entry:
+        mine = [m for m in watched if m.get("entryKey") == args.show_entry]
+        if not mine:
+            notify_telegram("🤔 That film is not being watched right now — it may "
+                            "not be in either cartelera yet.")
+            log(f"show-entry {args.show_entry}: no matching target")
+            return 0
+        shows = [s for m in mine for s in poll(m, cfg)]
+        if not shows:
+            where = describe(mine[0]["prefs"])
+            notify_telegram(f"🤔 <b>{html.escape(mine[0]['title'])}</b> has no showtime "
+                            f"matching <i>{html.escape(where)}</i> right now.")
+            log(f"show-entry {args.show_entry}: 0 showtimes")
+            return 0
+        movies = {m["key"]: m for m in mine}
+        venue_ids = sorted({s["cinemaId"] for s in shows})
+        cp_ids, _ = watchlist.split_chains(venue_ids)
+        names = cineteca.names()
+        try:
+            if cp_ids:
+                names.update(cinepolis.cinema_names(cfg["countryId"], cp_ids))
+        except Exception as exc:
+            log(f"warning: cinema name lookup failed ({exc})")
+        head = (f"🍿 <b>{html.escape(mine[0]['title'])}</b> — "
+                f"{len(shows)} función(es)")
+        # Deliberately does not touch seen.json: this is a view of what is on,
+        # not a report of what changed, so it must not suppress the next alert.
+        for part in format_messages(shows, movies, names, cfg, title=head):
+            notify_telegram(part)
+        log(f"show-entry {args.show_entry}: sent {len(shows)} showtime(s)")
+        return 0
+
     if args.resolve:
         for movie in watched:
             prefs = movie["prefs"]
@@ -359,29 +420,7 @@ def main() -> int:
 
     wanted: list[dict] = []
     for movie in watched:
-        prefs = movie["prefs"]
-        venues, _ = _venues_for(movie, prefs)
-        if not venues:
-            # Normal rather than exceptional: a film matched at both chains
-            # while only one of them has a cinema selected.
-            log(f"  {movie['key']}: no {movie['chain']} cinema selected, skipped")
-            continue
-        try:
-            if movie["chain"] == cineteca.CHAIN:
-                shows = cineteca.showtimes(movie["slug"], venues, log=log)
-            else:
-                shows = cinepolis.showtimes(
-                    cfg["countryId"], movie["slug"], venues, cfg["timezone"]
-                )
-        except Exception as exc:
-            # One bad slug must not cost us the other movies' showtimes.
-            log(f"warning: {movie['key']}: {exc}")
-            continue
-        hits = [s for s in shows if matches(s, prefs)]
-        for hit in hits:
-            hit["movieKey"] = movie["key"]
-        log(f"  {movie['key']}: {len(hits)}/{len(shows)} showtime(s) match ({describe(prefs)})")
-        wanted.extend(hits)
+        wanted.extend(poll(movie, cfg))
 
     new = [s for s in wanted if s["sessionId"] not in state["seen"]]
 

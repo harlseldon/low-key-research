@@ -24,6 +24,7 @@ from pathlib import Path
 
 from curl_cffi import requests
 
+import cine
 import cineteca
 import cinepolis
 
@@ -241,20 +242,27 @@ def resolve(cfg: dict, extras_path: Path, log) -> list[dict]:
 
     watched: dict[str, dict] = {}
 
-    def add(chain: str, slug: str, title: str, source: str, prefs: dict | None = None) -> None:
+    def add(chain: str, slug: str, title: str, source: str, prefs: dict | None = None,
+            entry_key: str | None = None) -> None:
         key = key_of(chain, slug)
         # First source to claim a target names it; manual pins are added first.
         if key not in watched:
             watched[key] = {"key": key, "chain": chain, "slug": slug,
-                            "title": title, "source": source, "prefs": prefs or {}}
-        elif prefs:
+                            "title": title, "source": source, "prefs": prefs or {},
+                            "entryKey": entry_key}
+        elif entry_key and not watched[key].get("entryKey"):
+            # Letterboxd may have claimed it first; the /cine entry still owns it
+            # for the purposes of "show me this film".
+            watched[key]["entryKey"] = entry_key
+        if key in watched and prefs:
             # A /cine entry's preferences still apply to a target Letterboxd or
             # a pin already claimed — otherwise choosing IMAX would silently do
             # nothing for a film that is also on the watchlist.
             watched[key]["prefs"] = {**prefs, **watched[key]["prefs"]}
 
     def add_everywhere(title: str, year: int | None, source: str,
-                       prefs: dict | None = None, skip: str | None = None) -> None:
+                       prefs: dict | None = None, skip: str | None = None,
+                       entry_key: str | None = None) -> None:
         """Claim the best match in every chain's cartelera, not just the best
         one overall — otherwise whichever chain happened to score higher would
         hide the same film playing at the other."""
@@ -263,7 +271,8 @@ def resolve(cfg: dict, extras_path: Path, log) -> list[dict]:
                 continue
             hit = best_match(title, year, pool, threshold)
             if hit:
-                add(chain, hit[0]["id"], hit[0].get("name") or title, source, prefs)
+                add(chain, hit[0]["id"], hit[0].get("name") or title, source, prefs,
+                    entry_key=entry_key)
 
     for slug in cfg.get("movies") or []:
         name = (by_key.get(key_of(cinepolis.CHAIN, slug)) or {}).get("name") or slug
@@ -274,13 +283,15 @@ def resolve(cfg: dict, extras_path: Path, log) -> list[dict]:
     for entry in load_extras(extras_path, log):
         prefs = {f: entry[f] for f in PREF_FIELDS if entry.get(f) is not None}
         title = entry.get("title") or entry["query"]
+        ekey = cine.entry_key(entry)
         if entry.get("slug"):
-            add(cinepolis.CHAIN, entry["slug"], title, "telegram", prefs)
+            add(cinepolis.CHAIN, entry["slug"], title, "telegram", prefs, entry_key=ekey)
             # The stored slug is Cinépolis', so the other chain still needs a
             # title match to be reached.
-            add_everywhere(title, None, "telegram", prefs, skip=cinepolis.CHAIN)
+            add_everywhere(title, None, "telegram", prefs, skip=cinepolis.CHAIN,
+                           entry_key=ekey)
             continue
-        add_everywhere(entry["query"], None, "telegram", prefs)
+        add_everywhere(entry["query"], None, "telegram", prefs, entry_key=ekey)
 
     matched = 0
     for film in fetch_letterboxd(cfg, log):

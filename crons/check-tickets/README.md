@@ -449,6 +449,18 @@ never both run and both report the same showtimes as new; if the cron already
 holds it, the bot says so rather than queueing. The poll sends the normal alert
 itself — the reply only reports whether there was anything.
 
+The button the wizard leaves behind means something different from `/refresh`,
+deliberately. `/refresh` is a manual tick: *what changed?* The button asks
+**what is on for this film**, and answers whether or not those showtimes have
+been reported before — having just changed what a film tracks, "nothing new
+since last time" is not the question being asked.
+
+That runs `check_tickets.py --show-entry <key>`, where the key identifies one
+`/cine` entry. `resolve` tags each target with the entry that asked for it, so
+one button covers a film at **both** chains. It leaves `state/seen.json` alone:
+it is a view of what is on, not a report of what changed, and must not suppress
+the next real alert.
+
 ### Every showtime is reported
 
 Alerts used to cap each film at twelve showtimes and say "… y N más", then
