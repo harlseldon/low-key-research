@@ -145,71 +145,105 @@ def stamp_es(when: datetime) -> str:
     return f"{DAYS_ES[when.weekday()]} {when.day:02d} {MONTHS_ES[when.month - 1]} · {when:%H:%M}"
 
 
-# Telegram rejects a sendMessage body over 4096 characters, and a film that
-# has just opened can easily bring 40+ showtimes across five days.
-MAX_SHOWS_PER_MOVIE = 12
+# Telegram rejects a sendMessage body over 4096 characters. Every showtime is
+# reported, so a long alert is split across several messages rather than capped
+# — leaving room for the headings a continuation has to repeat.
+CHUNK_LIMIT = 3600
 
 
-def format_message(shows: list[dict], movies: dict[str, dict], names: dict[str, str], cfg: dict) -> str:
-    """Group by chain, then by movie, then by cinema."""
-    lines = [f"🎬 <b>{len(shows)} nueva(s) función(es)</b>"]
+def _pack(items: list[tuple[tuple, str]]) -> list[list[str]]:
+    """Greedily fill messages, re-emitting the headings a split interrupts.
+
+    Each item carries the stack of headings it sits under, so a movie whose
+    showtimes straddle a split still says which chain, film and cinema the
+    second half belongs to.
+    """
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    cur_len = 0
+    shown: tuple = ()
+
+    def changed_suffix(headers: tuple, against: tuple) -> list[str]:
+        for i, head in enumerate(headers):
+            if i >= len(against) or against[i] != head:
+                return list(headers[i:])
+        return []
+
+    for headers, line in items:
+        needed = changed_suffix(headers, shown)
+        cost = sum(len(x) + 1 for x in needed) + len(line) + 1
+        if cur and cur_len + cost > CHUNK_LIMIT:
+            chunks.append(cur)
+            cur, cur_len, shown = [], 0, ()
+            needed = list(headers)
+            cost = sum(len(x) + 1 for x in needed) + len(line) + 1
+        cur.extend(needed)
+        cur.append(line)
+        cur_len += cost
+        shown = headers
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def format_messages(shows: list[dict], movies: dict[str, dict],
+                    names: dict[str, str], cfg: dict) -> list[str]:
+    """The alert, as one or more messages. Every showtime is included."""
     country = cfg["countryId"].lower()
 
     by_chain: dict[str, list[dict]] = {}
     for show in shows:
         by_chain.setdefault(show.get("chain") or cinepolis.CHAIN, []).append(show)
 
+    items: list[tuple[tuple, str]] = []
+
     for chain in [c for c in CHAIN_ORDER if c in by_chain] + \
                  [c for c in by_chain if c not in CHAIN_ORDER]:
-        chain_shows = by_chain[chain]
-        lines.append(f"\n{CHAIN_HEADING.get(chain, html.escape(chain))}")
+        chain_head = f"\n{CHAIN_HEADING.get(chain, html.escape(chain))}"
 
         by_movie: dict[str, list[dict]] = {}
-        for show in chain_shows:
+        for show in by_chain[chain]:
             by_movie.setdefault(show["movieKey"], []).append(show)
 
-        for movie_key, movie_shows in sorted(by_movie.items(), key=lambda kv: movies[kv[0]]["title"]):
+        for movie_key, movie_shows in sorted(by_movie.items(),
+                                             key=lambda kv: movies[kv[0]]["title"]):
             movie = movies[movie_key]
             icon = SOURCE_ICON.get(movie["source"], "🎞")
             exps = movie["prefs"].get("experiences") or []
             tag = f" · <i>solo {html.escape('/'.join(exps))}</i>" if exps else ""
-            lines.append(f"\n{icon} <b>{html.escape(movie['title'])}</b>{tag}")
-
-            # Soonest first, so the ones that survive the cap are the useful ones.
-            shown = sorted(movie_shows, key=lambda s: s["datetime"])
-            dropped = max(0, len(shown) - MAX_SHOWS_PER_MOVIE)
-            shown = shown[:MAX_SHOWS_PER_MOVIE]
+            movie_head = f"\n{icon} <b>{html.escape(movie['title'])}</b>{tag}"
 
             by_cinema: dict[str, list[dict]] = {}
-            for show in shown:
+            for show in sorted(movie_shows, key=lambda x: x["datetime"]):
                 by_cinema.setdefault(show["cinemaId"], []).append(show)
 
             for cinema_id, group in sorted(by_cinema.items()):
-                lines.append(f"  📍 {html.escape(names.get(cinema_id, cinema_id))}")
-                for show in sorted(group, key=lambda s: s["datetime"]):
+                cinema_head = f"  📍 {html.escape(names.get(cinema_id, cinema_id))}"
+                headers = (chain_head, movie_head, cinema_head)
+                for show in sorted(group, key=lambda x: x["datetime"]):
                     stamp = stamp_es(datetime.fromisoformat(show["datetime"]))
                     bits = [b for b in (show.get("experience"), show.get("format"),
                                         show.get("language")) if b]
                     detail = f" — {html.escape(' / '.join(bits))}" if bits else ""
                     # Cineteca publishes no screen number.
                     sala = f" (sala {show['screen']})" if show.get("screen") else ""
-                    lines.append(f"    • {html.escape(stamp)}{detail}{sala}")
+                    items.append((headers, f"    • {html.escape(stamp)}{detail}{sala}"))
 
-            if dropped:
-                lines.append(f"  <i>… y {dropped} función(es) más</i>")
-            if movie["chain"] == cineteca.CHAIN:
-                lines.append(f"  🔗 https://www.cinetecanacional.net/detallePelicula.php"
-                             f"?FilmId={movie['slug']}")
-            else:
-                lines.append(f"  🔗 https://cinepolis.com/{country}/pelicula/{movie['slug']}")
+            link = (f"  🔗 https://www.cinetecanacional.net/detallePelicula.php"
+                    f"?FilmId={movie['slug']}" if movie["chain"] == cineteca.CHAIN
+                    else f"  🔗 https://cinepolis.com/{country}/pelicula/{movie['slug']}")
+            items.append(((chain_head, movie_head), link))
 
-    text = "\n".join(lines)
-    if len(text) > 4000:  # last-resort guard: many movies at once
-        text = text[:3900].rsplit("\n", 1)[0] + "\n\n<i>… mensaje truncado</i>"
-
-    # Appended after truncation so the hint always survives a long message.
-    text += "\n\n➕ ¿Falta una peli? <code>/cine</code>"
-    return text
+    chunks = _pack(items)
+    out = []
+    for n, lines in enumerate(chunks, 1):
+        part = f" ({n}/{len(chunks)})" if len(chunks) > 1 else ""
+        head = f"🎬 <b>{len(shows)} nueva(s) función(es)</b>{part}"
+        body = "\n".join([head] + lines)
+        if n == len(chunks):
+            body += "\n\n➕ ¿Falta una peli? <code>/cine</code>"
+        out.append(body)
+    return out
 
 
 def notify_telegram(text: str) -> None:
@@ -375,8 +409,10 @@ def main() -> int:
                 names.update(cinepolis.cinema_names(cfg["countryId"], cp_ids))
         except Exception as exc:  # names are cosmetic, never fail the run over them
             log(f"warning: cinema name lookup failed ({exc})")
-        notify_telegram(format_message(new, movies, names, cfg))
-        log(f"notified {len(new)} new showtime(s)")
+        parts = format_messages(new, movies, names, cfg)
+        for part in parts:
+            notify_telegram(part)
+        log(f"notified {len(new)} new showtime(s) in {len(parts)} message(s)")
 
     for show in wanted:
         state["seen"][show["sessionId"]] = {"datetime": show["datetime"], "cinemaId": show["cinemaId"]}

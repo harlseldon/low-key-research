@@ -438,6 +438,25 @@ token fight and drop each other's messages, so never run a second one — note t
 `check_tickets.py --find-chat-id` also calls `getUpdates`, so stop the service
 before using it.
 
+### `/refresh` — don't wait for the tick
+
+Changing what a film tracks and then waiting up to ten minutes to see whether
+it caught anything is the common case, so `/refresh` polls both carteleras
+immediately. The same button appears right after the wizard saves an entry.
+
+It takes the **same lock as `run.sh`**, so a manual check and the cron can
+never both run and both report the same showtimes as new; if the cron already
+holds it, the bot says so rather than queueing. The poll sends the normal alert
+itself — the reply only reports whether there was anything.
+
+### Every showtime is reported
+
+Alerts used to cap each film at twelve showtimes and say "… y N más", then
+truncate the whole message at 4000 characters if it was still too long. Now
+nothing is dropped: the alert is split across as many messages as it takes,
+and a split that interrupts a film repeats the chain, film and cinema headings
+so the continuation still says what it is listing.
+
 ### `/watching` — what is actually being checked
 
 `/cine` lists only what you added by Telegram. `/watching` lists every target

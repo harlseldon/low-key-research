@@ -15,10 +15,16 @@ getUpdates — the cron only ever sends. Never run two of these.
 Long-lived; meant to be kept up by talleyrand-bot.service.
 """
 
+import fcntl
 import html
 import os
+import re
+import shutil
 import signal
+import subprocess
 import sys
+import threading
+from pathlib import Path
 
 import telebot
 from telebot import types
@@ -33,6 +39,60 @@ _allowed_raw = os.environ.get("ALLOWED_CHAT_IDS") or os.environ.get("TELEGRAM_CH
 ALLOWED = {int(x) for x in _allowed_raw.replace(" ", "").split(",") if x}
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+
+HERE = Path(__file__).resolve().parent
+# The very lock run.sh takes, so a manual check and the cron cannot both run
+# and both report the same showtimes as new.
+RUN_LOCK = HERE / ".run.lock"
+UV = shutil.which("uv") or "/usr/bin/uv"
+
+
+def _check_now() -> str:
+    """Poll once, right now. Returns a line describing what happened.
+
+    The poll sends its own alert if it finds anything; this only reports back
+    whether it did, so an edit can be confirmed without waiting for the tick.
+    """
+    with open(RUN_LOCK, "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return "⏳ A check was already running — its results are on their way."
+        try:
+            proc = subprocess.run(
+                [UV, "run", "--quiet", str(HERE / "check_tickets.py")],
+                cwd=HERE, capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return "⚠️ The check took too long and was stopped."
+
+    out = (proc.stderr or "") + (proc.stdout or "")
+    if proc.returncode != 0:
+        last = [l for l in out.strip().splitlines() if l.strip()]
+        detail = html.escape(last[-1][:200]) if last else f"exit {proc.returncode}"
+        return f"⚠️ The check failed:\n<code>{detail}</code>"
+
+    hit = re.search(r"notified (\d+) new showtime", out)
+    if hit:
+        return f"✅ Found {hit.group(1)} new showtime(s) — sent above."
+    if "no new showtimes" in out:
+        return "✅ Checked. Nothing new since last time."
+    watching = re.search(r"watching (\d+) target", out)
+    return f"✅ Checked {watching.group(1)} target(s)." if watching else "✅ Checked."
+
+
+def _check_in_background(chat, message_id):
+    def work():
+        result = _check_now()
+        try:
+            bot.edit_message_text(result, chat, message_id)
+        except Exception as exc:
+            print(f"[refresh] could not report: {exc}", flush=True)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _start_check(chat):
+    sent = bot.send_message(chat, "🔄 Checking both carteleras now…")
+    _check_in_background(chat, sent.message_id)
 
 
 def allowed(chat_id):
@@ -80,6 +140,7 @@ def cmd_start(m):
         "• <code>/cine &lt;title&gt;</code> — watch for it in cinemas\n"
         "• <code>/cine</code> — show the watchlist, with buttons to edit or remove\n"
         "• <code>/watching</code> — everything being watched, with 🗑 to stop one\n"
+        "• <code>/refresh</code> — check both carteleras right now\n"
         "• just type a title — same as /cine\n\n"
         "<i>Your Letterboxd watchlist is already checked automatically; this "
         "list is for anything extra.</i>")
@@ -301,6 +362,14 @@ def _render_watching(chat):
     bot.send_message(chat, "\n".join(lines), reply_markup=kb)
 
 
+@bot.message_handler(commands=["refresh"])
+def cmd_refresh(m):
+    print(f"[refresh] chat={m.chat.id}", flush=True)
+    if not allowed(m.chat.id):
+        return deny(m)
+    _start_check(m.chat.id)
+
+
 @bot.message_handler(commands=["watching"])
 def cmd_watching(m):
     print(f"[watching] chat={m.chat.id}", flush=True)
@@ -323,7 +392,7 @@ def cmd_cine(m):
 @bot.callback_query_handler(
     func=lambda c: c.data.split(":")[0] in (
         "cn", "cg", "cgd", "cf", "cfd", "cfb", "cc", "ccd", "ct", "cx", "ce",
-        "cw", "cu"))
+        "cw", "cu", "cr"))
 def on_cine_cb(c):
     chat = c.message.chat.id
     if not allowed(chat):
@@ -336,6 +405,10 @@ def on_cine_cb(c):
     draft = _drafts.get(key)
     if draft is None:
         return bot.answer_callback_query(c.id, "That button expired — run /cine again")
+
+    if kind == "cr":                                    # check right now
+        bot.answer_callback_query(c.id, "Checking…")
+        return _start_check(chat)
 
     if kind == "cw":                                    # stop watching a target
         cine.ignore(draft["key"], draft.get("title") or draft["key"], chat_id=chat)
@@ -457,10 +530,13 @@ def on_cine_cb(c):
           f"slug={entry['slug']} {cine.describe(entry)}", flush=True)
 
     waiting = "" if entry["slug"] else "\n⏳ Not in the cartelera yet — I'll keep checking."
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("🔄 Check now", callback_data="cr:" + _token({})))
     bot.edit_message_text(
         f"🍿 Tracking <b>{html.escape(entry['title'])}</b>\n"
         f"<i>{html.escape(cine.describe(entry))}</i>{waiting}\n\n"
-        f"You'll get a message when new showtimes appear.", chat, c.message.message_id)
+        f"You'll get a message when new showtimes appear, or check straight away.",
+        chat, c.message.message_id, reply_markup=kb)
 
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
@@ -492,6 +568,7 @@ if __name__ == "__main__":
         bot.set_my_commands([
             types.BotCommand("cine", "Add a film, or list what you added"),
             types.BotCommand("watching", "Everything being watched, with 🗑"),
+            types.BotCommand("refresh", "Check both carteleras right now"),
             types.BotCommand("help", "What this bot does"),
         ])
     except Exception as exc:  # cosmetic; never keep the bot from starting
