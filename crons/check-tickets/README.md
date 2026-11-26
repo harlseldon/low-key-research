@@ -80,8 +80,9 @@ Cineteca has three sedes, offered in `/cine` exactly like the Cinépolis cinemas
 | `cineteca-artes` | Cineteca de las Artes | `002` |
 | `cineteca-chapultepec` | Cineteca Chapultepec | `001` |
 
-`cineteca.py` talks to `ProyectoAlt/obtener_cartelera.php`, the plain JSON
-endpoint the cartelera page's own jQuery calls. It takes `fecha` and `sede`, and
+`cineteca.py` talks to `/obtener_cartelera.php` at the site root, the plain
+JSON endpoint the cartelera page's own jQuery calls. (It used to live under
+`ProyectoAlt/`; that copy now answers every request with `status: "error"`.) It takes `fecha` and `sede`, and
 answers roughly a week ahead; past that every date is empty.
 
 The whole window is fetched **once per run** and every watched film reads its

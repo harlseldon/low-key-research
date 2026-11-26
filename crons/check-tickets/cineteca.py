@@ -27,7 +27,10 @@ from curl_cffi import requests
 
 import tmdb
 
-CARTELERA_URL = "https://www.cinetecanacional.net/ProyectoAlt/obtener_cartelera.php"
+# The cartelera page's own script calls this relative to /cartelera.php, so it
+# lives at the site root. The older copy under /ProyectoAlt/ was left behind and
+# answers every request with status "error" (seen from 2026-11-19 at the latest).
+CARTELERA_URL = "https://www.cinetecanacional.net/obtener_cartelera.php"
 DETAIL_URL = "https://www.cinetecanacional.net/detallePelicula.php"
 IMPERSONATE = "chrome"
 
