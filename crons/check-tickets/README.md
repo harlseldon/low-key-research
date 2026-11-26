@@ -123,6 +123,16 @@ take a minute and to surface films that were silently unmatched before. A film
 TMDB genuinely does not have is marked `tmdbDone` and never asked about again;
 a network failure is not marked, so it retries.
 
+Cinépolis has the same problem from the other side: it sometimes publishes a
+film **only** under its Mexican title. Dune 3 is "Duna: Parte Tres" in both its
+`name` and its `originalName`, which scores 0.80 against Letterboxd's "Dune:
+Part Three" — under the threshold, so it went unwatched through its whole
+presale. Letterboxd entries carry an IMDb id, so `tmdb.local_title()` asks TMDB
+for the Mexican title by that id (an exact lookup, not a search) and the
+watchlist is matched under both names. The answers are cached in
+`state/letterboxd-titles.json`; an upcoming film is asked again weekly, since
+its local title can still change before release.
+
 ### Why the original titles are scraped
 
 The cartelera JSON carries only the Spanish `titulo`, which a Letterboxd

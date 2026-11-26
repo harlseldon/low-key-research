@@ -73,3 +73,21 @@ def names(title: str, year: int | None = None) -> dict:
             seen.add(folded)
             titles.append(name.strip())
     return {"titles": titles, "year": int(released) if released.isdigit() else None}
+
+
+def local_title(imdb_id: str) -> str | None:
+    """The film's release title in `LANGUAGE`, looked up by IMDb id.
+
+    Cinépolis publishes some films only under their Mexican title — Dune 3 is
+    "Duna: Parte Tres" in both its name and its "original" name — so an English
+    Letterboxd title can never reach it by similarity alone. Letterboxd already
+    knows the IMDb id, which makes this an exact lookup rather than a search.
+
+    Returns None when TMDB has no such film; raises when the call fails, so a
+    network blip is retried rather than remembered as "no title".
+    """
+    found = _get(f"/find/{imdb_id}", external_source="imdb_id", language=LANGUAGE)
+    for movie in found.get("movie_results") or []:
+        if movie.get("title"):
+            return movie["title"]
+    return None

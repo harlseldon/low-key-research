@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from curl_cffi import requests
 import cine
 import cineteca
 import cinepolis
+import tmdb
 
 # Cinépolis prefixes re-releases and film-cycle bookings with tags that are not
 # part of the title ("RE Avengers", "TCF El Camino", "CLTCF Delicioso").
@@ -69,10 +71,59 @@ def fetch_letterboxd(cfg: dict, log) -> list[dict]:
         return []
 
     return [
-        {"title": e["title"], "year": _year(e.get("release_year"))}
+        {"title": e["title"], "year": _year(e.get("release_year")),
+         "imdb": e.get("imdb_id")}
         for e in entries
         if e.get("title")
     ]
+
+
+# An upcoming film's Mexican title can still change before release, so those
+# are asked again after this long; a released film's title is kept for good.
+LOCAL_TITLE_REFRESH = timedelta(days=7)
+
+
+def local_titles(films: list[dict], cache_path: Path, log) -> dict[str, str]:
+    """Mexican release titles for Letterboxd films, keyed by IMDb id.
+
+    Cached in `cache_path`, since the watchlist holds hundreds of films and is
+    read every run. Without `TMDB_API_KEY` this returns nothing and matching
+    falls back to the English titles alone.
+    """
+    if not tmdb.enabled():
+        return {}
+    try:
+        cache = json.loads(cache_path.read_text())
+    except (FileNotFoundError, ValueError):
+        cache = {}
+
+    now = datetime.now(timezone.utc)
+    asked = 0
+    for film in films:
+        imdb_id = film.get("imdb")
+        if not imdb_id:
+            continue
+        entry = cache.get(imdb_id)
+        if entry:
+            upcoming = (film.get("year") or 0) >= now.year or not entry.get("title")
+            fresh = now - datetime.fromisoformat(entry["at"]) < LOCAL_TITLE_REFRESH
+            if fresh or not upcoming:
+                continue
+        try:
+            title = tmdb.local_title(imdb_id)
+        except Exception as exc:
+            log(f"warning: tmdb {imdb_id} ({film['title']}): {exc}")
+            continue  # not cached, so retried next run
+        cache[imdb_id] = {"title": title, "at": now.isoformat(timespec="seconds")}
+        asked += 1
+
+    if asked:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=1, sort_keys=True))
+        tmp.replace(cache_path)
+        log(f"tmdb: looked up the Mexican title of {asked} watchlist film(s)")
+    return {k: v["title"] for k, v in cache.items() if v.get("title")}
 
 
 def load_extras(path: Path, log) -> list[dict]:
@@ -294,9 +345,16 @@ def resolve(cfg: dict, extras_path: Path, log) -> list[dict]:
         add_everywhere(entry["query"], None, "telegram", prefs, entry_key=ekey)
 
     matched = 0
-    for film in fetch_letterboxd(cfg, log):
+    films = fetch_letterboxd(cfg, log)
+    spanish = local_titles(films, extras_path.parent / "letterboxd-titles.json", log)
+    for film in films:
         before = len(watched)
         add_everywhere(film["title"], film["year"], "letterboxd")
+        # Cinépolis may publish only the Mexican title, which the English one
+        # cannot reach by similarity ("Dune: Part Three" vs "Duna: Parte Tres").
+        local = spanish.get(film.get("imdb") or "")
+        if local and normalize(local) != normalize(film["title"]):
+            add_everywhere(local, film["year"], "letterboxd")
         if len(watched) > before:
             matched += 1
     log(f"letterboxd: {matched} watchlist film(s) are in a cartelera")
